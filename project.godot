@@ -4,6 +4,10 @@
 
 config_version=5
 
+[admob]
+
+general/ios/app_id="ca-app-pub-7643759977011671~9455277942"
+
 [application]
 
 config/name="左右為難"

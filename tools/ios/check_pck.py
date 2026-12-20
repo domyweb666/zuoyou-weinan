@@ -9,10 +9,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 # 開頭是這些的都不准進包（開發用的檔案）
 FORBIDDEN = [
     "tests/", "docs/", "tools/", "shots/", "sim/", "build/", "dl/", ".vibe/", ".claude/", ".github/",
+    "addons/admob/gdscript/sample/", "addons/admob/assets/", "addons/admob/internal/mock/", "addons/admob/internal/editor/",
 ]
 # 難度表不是 Godot 的資源，漏了不會報錯，只會悄悄退回內建的數字，所以寫死在這裡
 REQUIRED = [
     "project.binary", "scripts/main.gdc", "data/difficulty.json", "assets/fonts/OFL.txt", "assets/icon/splash.png.import",
+    "scripts/ads.gdc", "addons/admob/LICENSE", "addons/admob/gdscript/src/api/AdView.gdc",
 ]
 
 

@@ -5,7 +5,9 @@ const ARENA_R := 310.0
 const PLAYER_R := 13.0
 const HIT_SCALE := 0.8          # 判定比看到的小一點，擦邊不算
 const PLAYER_SPEED := 340.0
-const STICK_R := 70.0
+const PLAYER_RESPONSE := 50.0     # 越大越跟手：50 約 50 毫秒到九成速，太大會一格一格跳
+const STICK_R := 70.0             # 畫出來的大小
+const STICK_THROW := 40.0         # 拇指滑這麼遠就是全速
 const DEAD_ZONE := 0.12
 const STICK_GRAB := 2.2          # 手指落在搖桿半徑的幾倍內算按到
 const SAVE_PATH := "user://save.cfg"
@@ -69,6 +71,7 @@ const DEATH_VIBRATE_MS := 350
 const SHIELD_SLOW_TIME := 0.3    # 護盾被打破也慢一下，比死掉短
 const SHIELD_SLOW_FACTOR := 0.2
 const RESULT_SLIDE_TIME := 0.45
+const RESULT_DOWN := 50.0        # 結算頁往下移，上面留給橫幅廣告
 
 # 音樂：soft 給開始與結束畫面，game 給遊戲中
 # 後面的數字是量到的響度（LUFS），用來把兩首音量拉齊
@@ -107,6 +110,7 @@ class Item:
 
 class Stick:
 	var touch := -1
+	var origin := Vector2.ZERO   # 拇指的中心點。畫面上的搖桿不動，這個會跟著滑出去的拇指走
 	var vec := Vector2.ZERO
 
 
@@ -188,6 +192,7 @@ func _ready() -> void:
 	_reset_field()
 	_show_ready()
 	_play_music("soft")
+	Ads.start()
 
 
 # ---------- 輸入 ----------
@@ -199,12 +204,7 @@ func _input(event: InputEvent) -> void:
 				return
 			_touches[event.index] = true
 			# 搖桿位置固定，手指要按在搖桿附近才抓得到
-			for i in 2:
-				var s: Stick = sticks[i]
-				var d: Vector2 = event.position - _stick_home(i)
-				if s.touch == -1 and d.length() <= STICK_R * STICK_GRAB:
-					s.touch = event.index
-					s.vec = d / STICK_R
+			_grab_stick(event.index, event.position)
 		else:
 			_touches.erase(event.index)
 			for s in sticks:
@@ -212,9 +212,32 @@ func _input(event: InputEvent) -> void:
 					s.touch = -1
 					s.vec = Vector2.ZERO
 	elif event is InputEventScreenDrag:
+		var held := false
 		for s in sticks:
 			if s.touch == event.index:
-				s.vec = (event.position - _stick_home(sticks.find(s))) / STICK_R
+				held = true
+				_push_stick(s, event.position)
+		# 按偏了再滑進來也要抓得到，不用抬手重按
+		if not held and state == State.PLAYING:
+			_grab_stick(event.index, event.position)
+
+
+func _grab_stick(index: int, at: Vector2) -> void:
+	for i in 2:
+		var s: Stick = sticks[i]
+		if s.touch == -1 and at.distance_to(_stick_home(i)) <= STICK_R * STICK_GRAB:
+			s.touch = index
+			s.origin = _stick_home(i)
+			_push_stick(s, at)
+
+
+## 拇指滑過頭時中心點跟上去，往回滑才會馬上轉向，不用先滑回搖桿中間
+func _push_stick(s: Stick, at: Vector2) -> void:
+	var d := at - s.origin
+	if d.length() > STICK_THROW:
+		d = d.limit_length(STICK_THROW)
+		s.origin = at - d
+	s.vec = d / STICK_THROW
 
 
 func _keyboard(i: int) -> Vector2:
@@ -317,6 +340,7 @@ func start_game(run_seed := -1) -> void:
 	_time_label.visible = true
 	_result.visible = false
 	_result_ready = false
+	Ads.hide_banner()
 	_sfx("start")
 	_play_music("game")
 
@@ -350,7 +374,7 @@ func _step(dt: float) -> void:
 
 	for i in 2:
 		var target := _move(i) * PLAYER_SPEED
-		pvel[i] = pvel[i].lerp(target, 1.0 - exp(-dt * 18.0))
+		pvel[i] = pvel[i].lerp(target, 1.0 - exp(-dt * PLAYER_RESPONSE))
 		ppos[i] += pvel[i] * dt
 		ppos[i] = ppos[i].limit_length(ARENA_R - PLAYER_R)
 		_grace[i] = maxf(0.0, _grace[i] - dt)
@@ -1078,12 +1102,13 @@ func _fill_result() -> void:
 	_res_slide.position.y = get_viewport_rect().size.y
 	var tw := create_tween()
 	tw.tween_property(_res_dim, "modulate:a", 1.0, 0.2)
-	tw.parallel().tween_property(_res_slide, "position:y", 0.0, RESULT_SLIDE_TIME) \
+	tw.parallel().tween_property(_res_slide, "position:y", RESULT_DOWN, RESULT_SLIDE_TIME) \
 		.set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	tw.parallel().tween_method(func(v: float) -> void: _res_time.text = "%.1f 秒" % v,
 		0.0, time, RESULT_SLIDE_TIME + 0.25)
 	tw.tween_callback(func() -> void:
 		_result_ready = true
+		Ads.show_banner()
 		_res_button.disabled = false)
 	for badge in fresh:
 		tw.tween_callback(func() -> void: badge.pivot_offset = badge.size * 0.5)

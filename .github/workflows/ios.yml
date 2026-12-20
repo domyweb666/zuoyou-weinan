@@ -28,6 +28,7 @@ env:
   PROFILE_NAME: Zuoyou CI App Store
   # 跟本機開發用的同一版。換版時下面的 SHA-256 要一起換（來源：官方 release 頁）
   GODOT_RELEASE: https://github.com/godotengine/godot/releases/download/4.7.2-stable
+  ADMOB_RELEASE: https://github.com/poingstudios/godot-admob-plugin/releases/download/v5.1.0
 
 jobs:
   # 便宜的機器先擋：缺 secret、匯出有錯就不開 Mac
@@ -125,29 +126,33 @@ jobs:
         uses: actions/cache@v4
         with:
           path: dl
-          key: godot-4.7.2-macos-ios
+          key: godot-4.7.2-macos-ios-admob-5.1.0
 
-      - name: 下載 Godot、匯出範本
+      - name: 下載 Godot、匯出範本、AdMob 的 iPhone 檔
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p dl && cd dl
           curl -sSLf --retry 3 -o godot.zip "$GODOT_RELEASE/Godot_v4.7.2-stable_macos.universal.zip"
           curl -sSLf --retry 3 -o t.tpz "$GODOT_RELEASE/Godot_v4.7.2-stable_export_templates.tpz"
+          curl -sSLf --retry 3 -o admob-ios.zip "$ADMOB_RELEASE/ios-template-v4.7.2.zip"
           shasum -a 256 -c - <<'S'
           c58a24e31d720be9d62f60cb5627c4e695fb72f21b0cfe1bc9ccaa9a3b3ba63e  godot.zip
           f298490b8d44d934be425a5a65a51bf15f422428b229a06a6e11d9ffea248011  t.tpz
+          6e7f1c807761f9c0ad45d335ac4c74acd4bba7a31f9e1c7cd16a5220010cce71  admob-ios.zip
           S
           # 範本整包 1.3 GB，只留 iPhone 用的，快取才不會太大
           unzip -qj t.tpz templates/ios.zip templates/version.txt -d tpl
           rm t.tpz
 
-      - name: 裝好 Godot 與範本
+      - name: 裝好 Godot、範本與廣告外掛
         run: |
           set -euo pipefail
           unzip -q dl/godot.zip -d "$RUNNER_TEMP/godot"
           T="$HOME/Library/Application Support/Godot/export_templates/4.7.2.stable"
           mkdir -p "$T" build && cp dl/tpl/* "$T/"
+          unzip -q dl/admob-ios.zip -d "$RUNNER_TEMP/admob-ios"
+          bash tools/ios/install_admob.sh "$RUNNER_TEMP/admob-ios"
           touch build/.gdignore dl/.gdignore
 
       - name: 解開音檔

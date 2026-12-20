@@ -4,7 +4,7 @@
 # Godot 4.7.2 用的 FreeType 沒有支援，交給系統字型可能整片缺字，而且 Windows 上看不出來。
 #
 # 留下的字：
-#   - 專案裡所有 .gd、.tscn、.tres 出現過的字。遊戲沒有打字的地方，這樣就夠
+#   - 專案裡所有 .gd、.tscn、.tres 出現過的字，註解不算。遊戲沒有打字的地方，這樣就夠
 #   - 英數、注音、假名、全形標點、箭頭、幾何圖形
 # 加了新的介面文字就要重跑一次，不然 iPhone 上新的字可能顯示不出來。漏跑時 tools/font/check_font.py 會報錯。
 #
@@ -13,6 +13,7 @@
 # 用法（在專案根目錄）：python tools/font/subset_font.py <抓下來的 NotoSansTC-Bold.otf>
 import hashlib
 import pathlib
+import re
 import sys
 
 from fontTools import subset
@@ -45,7 +46,10 @@ def project_chars() -> set[int]:
     for folder in SCAN_DIRS:
         for path in (ROOT / folder).rglob("*"):
             if path.suffix in SCAN_SUFFIXES:
-                found |= {ord(c) for c in path.read_text(encoding="utf-8") if ord(c) >= 0x20}
+                text = path.read_text(encoding="utf-8")
+                if path.suffix == ".gd":
+                    text = re.sub(r"(?m)(^|\s)##?\s.*$", "", text)   # 註解不會出現在畫面上
+                found |= {ord(c) for c in text if ord(c) >= 0x20}
     return found
 
 

@@ -28,6 +28,9 @@ if [ "$MODE" = xcode ]; then
   # 出口合規：沒有這行的話，每次上傳後都要到後台回答一次加密問題
   [ "$(plutil -extract ITSAppUsesNonExemptEncryption raw build/zuoyou/zuoyou-Info.plist)" = false ] \
     || { echo "::error::Info.plist 沒有 ITSAppUsesNonExemptEncryption=false"; exit 1; }
+  # 少了 AdMob 編號，app 一打開就會當掉
+  [ "$(plutil -extract GADApplicationIdentifier raw build/zuoyou/zuoyou-Info.plist)" = "ca-app-pub-7643759977011671~9455277942" ] \
+    || { echo "::error::Info.plist 的 AdMob 編號不對或沒有，外掛沒裝好"; exit 1; }
   # Godot 的範本一定會帶這三個用途說明，留空的話上傳可能被 Apple 擋（遊戲其實不會用到）
   for KEY in NSCameraUsageDescription NSMicrophoneUsageDescription NSPhotoLibraryUsageDescription; do
     [ -n "$(plutil -extract "$KEY" raw build/zuoyou/zuoyou-Info.plist)" ] \

@@ -7,7 +7,7 @@ cd "$(git rev-parse --show-toplevel)"
 MSG="${1:?要寫這版改了什麼}"
 TAG="${2:-}"
 KEY=.secrets/audio.key
-KEEP=(.github .gitattributes .gitignore assets data export_presets.cfg project.godot scenes scripts tools/.gdignore tools/font tools/ios)
+KEEP=(.github .gitattributes .gitignore addons assets data export_presets.cfg project.godot scenes scripts tools/.gdignore tools/font tools/ios)
 AUDIO_RE='\.(ogg|wav|mp3|flac)$'
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "還有沒提交的修改，先提交再發布"; exit 1; }
@@ -35,7 +35,7 @@ git update-index --add --cacheinfo "100644,$AUDIO,tools/ios/audio.tree"
 git update-index --add --cacheinfo "100644,$(git rev-parse HEAD:tools/ios/public_README.md),README.md"
 
 # 保險：沒加密的音檔和密碼絕對不能在裡面
-if git ls-files | grep -iE "$AUDIO_RE|^\.secrets/"; then
+if git ls-files | grep -iE "$AUDIO_RE|^\.secrets/" | grep -v '^addons/admob/assets/music.ogg$'; then
   echo "上面這些檔不能公開，停止"; exit 1
 fi
 

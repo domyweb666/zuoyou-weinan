@@ -7,6 +7,7 @@ const BG := Color("0f1b26")
 const CREAM := Color("f5e8d1")
 const YELLOW := Color("ffca52")
 const FONT_LICENSE_PATH := "res://assets/fonts/OFL.txt"
+const ADMOB_LICENSE_PATH := "res://addons/admob/LICENSE"
 const SIDE := 0.12    # 左右各留一成二，閃開瀏海
 
 var scroll: ScrollContainer
@@ -75,6 +76,8 @@ func _fill() -> void:
 	_text("字型：Noto Sans TC", 28, YELLOW)
 	_text("SIL Open Font License 1.1，只留下遊戲用得到的字", 22, CREAM)
 	_text(FileAccess.get_file_as_string(FONT_LICENSE_PATH), 18, CREAM)
+	_text("Godot AdMob Plugin：Poing Studios", 28, YELLOW)
+	_text(FileAccess.get_file_as_string(ADMOB_LICENSE_PATH), 18, CREAM)
 	_text("遊戲引擎：Godot Engine", 28, YELLOW)
 	_text(Engine.get_license_text(), 18, CREAM)
 	_text("Godot 用到的第三方元件", 28, YELLOW)
