@@ -1,0 +1,36 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+
+config_version=5
+
+[application]
+
+config/name="左右為難"
+config/use_custom_user_dir=true
+config/custom_user_dir_name="zuoyou-weinan"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.7", "Mobile")
+boot_splash/bg_color=Color(0.059, 0.106, 0.149, 1)
+boot_splash/image="res://assets/icon/splash.png"
+boot_splash/stretch_mode=0
+config/icon="res://assets/icon/icon.png"
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+window/handheld/orientation=4
+
+[input_devices]
+
+pointing/emulate_touch_from_mouse=true
+
+[rendering]
+
+renderer/rendering_method="mobile"
+textures/vram_compression/import_etc2_astc=true
+environment/defaults/default_clear_color=Color(0.059, 0.106, 0.149, 1)
+anti_aliasing/quality/msaa_2d=2

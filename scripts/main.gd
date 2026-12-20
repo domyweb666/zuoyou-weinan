@@ -1,0 +1,1140 @@
+extends Node2D
+## 左右為難：左手管藍色、右手管橘色，兩隻都要躲開四面八方飛來的障礙物。
+
+const ARENA_R := 310.0
+const PLAYER_R := 13.0
+const HIT_SCALE := 0.8          # 判定比看到的小一點，擦邊不算
+const PLAYER_SPEED := 340.0
+const STICK_R := 70.0
+const DEAD_ZONE := 0.12
+const STICK_GRAB := 2.2          # 手指落在搖桿半徑的幾倍內算按到
+const SAVE_PATH := "user://save.cfg"
+
+const PLAYER_COLORS: Array[Color] = [Color("20a5a6"), Color("dd5639")]
+const PLAYER_NAMES: Array[String] = ["藍綠（左手）", "橘紅（右手）"]
+# 色票來自 Baldur - Neon Darkness，延伸出場地兩階與獎勵黃
+const BG_COLOR := Color("0f1b26")
+const CREAM := Color("f5e8d1")
+const ARENA_COLOR := Color("20344d")
+const INNER_COLOR := Color("293e55")
+const RING_COLOR := Color("20a5a6")
+# 奶油白＝兩隻都會傷；角色的顏色＝只跟那隻有關；黃色＝好東西
+const SPIKE_COLOR := CREAM
+const MINE_COLOR := CREAM
+const DART_COLOR := CREAM
+const SHIELD_COLOR := CREAM
+const ITEM_COLOR := Color("ffca52")   # 兩隻都能撿的道具
+const SLOW_COLOR := ITEM_COLOR
+
+# 撐過這些秒數會跳成就提醒；超過最後一個之後每 30 秒再跳一次
+const MILESTONES: Array = [
+	[10, "暖身完成"],
+	[20, "左右開弓"],
+	[30, "一心二用"],
+	[45, "雙手萬能"],
+	[60, "撐過一分鐘"],
+	[90, "左右腦分家"],
+	[120, "這不是人類"],
+]
+const TOAST_TIME := 2.4
+const TOAST_COLOR := ITEM_COLOR
+
+# 各種東西幾秒後開始出現
+const MINE_FROM := 3.0
+const DART_FROM := 6.0
+const COLORED_FROM := 10.0
+const ITEM_FROM := 12.0
+const WALL_FROM := 15.0
+
+# 基準速度，實際速度再乘上難度表的 speed_permille
+const DIFFICULTY_PATH := "res://data/difficulty.json"
+const SPIKE_SPEED := 230.0
+const MINE_SPEED := 90.0
+const WALL_SPEED := 170.0
+const DART_SPEED := 620.0   # 飛鏢靠預告時間變難，速度不變
+
+const COLORED_CHANCE := 0.35
+const ITEM_LIFE := 6.0
+const ITEM_R := 18.0
+const SLOW_TIME := 3.0
+const SLOW_FACTOR := 0.4
+const SHIELD_GRACE := 1.0       # 護盾破掉後的短暫保護
+
+# 被打到的子彈時間：先整個停住一下，再用慢動作播完，鏡頭往被打到的地方推近
+const HIT_FREEZE := 0.12
+const DYING_TIME := 1.5
+const DYING_SLOW := 0.12
+const DYING_ZOOM := 0.32
+const DEATH_VIBRATE_MS := 350
+const SHIELD_SLOW_TIME := 0.3    # 護盾被打破也慢一下，比死掉短
+const SHIELD_SLOW_FACTOR := 0.2
+const RESULT_SLIDE_TIME := 0.45
+
+# 音樂：soft 給開始與結束畫面，game 給遊戲中
+# 後面的數字是量到的響度（LUFS），用來把兩首音量拉齊
+const MUSIC_DIR := "res://assets/music/"
+const MUSIC_LOUDNESS := {"soft": -23.3, "game": -14.6}
+const MUSIC_TARGET := -24.0
+const SFX_DIR := "res://assets/sfx/"
+const SFX_NAMES := ["start", "death", "shield_get", "shield_break", "slow", "clear",
+	"milestone", "record", "dart_warn", "dart_fire", "item_appear", "wall"]
+const SFX_VOICES := 8
+const FONT_PATH := "res://assets/fonts/NotoSansTC-Bold-subset.otf"
+
+enum State { READY, PLAYING, DYING, OVER }
+enum Kind { SPIKE, MINE, DART }
+enum ItemKind { SHIELD, SLOW, CLEAR }
+
+
+class Hazard:
+	var kind: int
+	var pos: Vector2
+	var vel: Vector2
+	var r: float
+	var owner := -1    # -1 兩隻都會傷；0 或 1 只傷那一隻
+	var delay := 0.0   # 還在預告、還沒射出去的秒數
+	var rot := 0.0
+	var spin := 0.0
+	var dead := false
+
+
+class Item:
+	var kind: int
+	var owner := -1    # 護盾只有同色的那隻能撿
+	var pos: Vector2
+	var life := ITEM_LIFE
+
+
+class Stick:
+	var touch := -1
+	var vec := Vector2.ZERO
+
+
+var state: int = State.READY
+var time := 0.0
+var best := 0.0
+var ppos: Array[Vector2] = [Vector2.ZERO, Vector2.ZERO]
+var pvel: Array[Vector2] = [Vector2.ZERO, Vector2.ZERO]
+var hazards: Array[Hazard] = []
+var items: Array[Item] = []
+var sticks: Array[Stick] = [Stick.new(), Stick.new()]
+var override_moves: Array = []   # 自動試玩用：塞兩個 Vector2 就不讀搖桿
+var diff := Difficulty.new()
+var save_enabled := true         # 自動試玩會關掉，免得蓋掉真的紀錄
+
+var _rng := RandomNumberGenerator.new()
+var _speed := 1.0
+var _spawn_t := 0.0
+var _wall_t := 0.0
+var _item_t := 0.0
+var _aim_turn := 0
+var _shield_turn := 0
+var _slow_t := 0.0
+var _blast_t := 0.0
+var _blast_pos := Vector2.ZERO
+var _shield: Array[bool] = [false, false]
+var _grace: Array[float] = [0.0, 0.0]
+var _dead_index := -1
+var _death_text := ""
+var _dying_t := 0.0
+var _shake := 0.0
+var _armed := true
+var _new_record := false
+var _particles: Array[Dictionary] = []
+var _pulse := 0.0
+var _milestone_i := 0
+var _next_extra := 150
+var _toast_t := 0.0
+var _hit_pos := Vector2.ZERO
+var _hit_slow_t := 0.0
+var _flash := 0.0
+var _zoom := 1.0
+var _prev_best := 0.0
+var _plays := 0
+var _result_ready := false
+var _touches := {}               # 現在按在螢幕上的手指
+
+var _music: AudioStreamPlayer
+var _music_name := ""
+var _sfx_players: Array[AudioStreamPlayer] = []
+var _sfx_streams := {}
+var _sfx_next := 0
+
+var _license: LicensePage
+var _license_button: Button
+var _time_label: Label
+var _toast_label: Label
+var _title_label: Label
+var _sub_label: Label
+var _result: Control
+var _res_dim: ColorRect
+var _res_slide: CenterContainer
+var _res_death: Label
+var _res_time: Label
+var _res_tag: PanelContainer
+var _res_best: Label
+var _res_ach: Label
+var _res_next: Label
+var _res_button: Button
+var _res_badges: Array[PanelContainer] = []
+
+
+func _ready() -> void:
+	RenderingServer.set_default_clear_color(BG_COLOR)
+	_build_ui()
+	_build_audio()
+	diff.load_file(DIFFICULTY_PATH)
+	_load_best()
+	_reset_field()
+	_show_ready()
+	_play_music("soft")
+
+
+# ---------- 輸入 ----------
+
+func _input(event: InputEvent) -> void:
+	if event is InputEventScreenTouch:
+		if event.pressed:
+			if _on_license(event.position):
+				return
+			_touches[event.index] = true
+			# 搖桿位置固定，手指要按在搖桿附近才抓得到
+			for i in 2:
+				var s: Stick = sticks[i]
+				var d: Vector2 = event.position - _stick_home(i)
+				if s.touch == -1 and d.length() <= STICK_R * STICK_GRAB:
+					s.touch = event.index
+					s.vec = d / STICK_R
+		else:
+			_touches.erase(event.index)
+			for s in sticks:
+				if s.touch == event.index:
+					s.touch = -1
+					s.vec = Vector2.ZERO
+	elif event is InputEventScreenDrag:
+		for s in sticks:
+			if s.touch == event.index:
+				s.vec = (event.position - _stick_home(sticks.find(s))) / STICK_R
+
+
+func _keyboard(i: int) -> Vector2:
+	var keys := [KEY_A, KEY_D, KEY_W, KEY_S] if i == 0 else [KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN]
+	var v := Vector2.ZERO
+	if Input.is_physical_key_pressed(keys[0]): v.x -= 1.0
+	if Input.is_physical_key_pressed(keys[1]): v.x += 1.0
+	if Input.is_physical_key_pressed(keys[2]): v.y -= 1.0
+	if Input.is_physical_key_pressed(keys[3]): v.y += 1.0
+	return v.normalized()
+
+
+func _move(i: int) -> Vector2:
+	if override_moves.size() == 2:
+		return (override_moves[i] as Vector2).limit_length(1.0)
+	var v := sticks[i].vec
+	if v.length() < DEAD_ZONE:
+		v = _keyboard(i)
+	return v.limit_length(1.0)
+
+
+func _stick_home(i: int) -> Vector2:
+	var size := get_viewport_rect().size
+	return Vector2(size.x * (0.12 if i == 0 else 0.88), size.y * 0.68)
+
+
+func _any_input() -> bool:
+	return not _touches.is_empty() or Input.is_physical_key_pressed(KEY_SPACE)
+
+
+## 按在授權鈕上、或授權頁開著的時候，這一下不算點畫面開始
+func _on_license(at: Vector2) -> bool:
+	return _license.visible or (_license_button.visible and _license_button.get_global_rect().has_point(at))
+
+
+func _wants_start() -> bool:
+	if _license.visible:
+		return false
+	if Input.is_physical_key_pressed(KEY_SPACE):
+		return true
+	# 開始畫面點哪裡都開始；結算頁要兩根拇指都放上去（或按按鈕），免得手滑就重開
+	if state == State.READY:
+		return not _touches.is_empty()
+	return sticks[0].touch != -1 and sticks[1].touch != -1
+
+
+# ---------- 流程 ----------
+
+func _process(dt: float) -> void:
+	_pulse += dt
+	var world_dt := dt
+	var zoom_to := 1.0
+	_music.pitch_scale = lerpf(_music.pitch_scale, 0.8 if _slow_t > 0.0 and state == State.PLAYING else 1.0, minf(1.0, dt * 6.0))
+	match state:
+		State.READY, State.OVER:
+			if not _armed and not _any_input():
+				_armed = true
+			if _armed and _wants_start() and (state == State.READY or _result_ready):
+				start_game()
+		State.PLAYING:
+			if _hit_slow_t > 0.0:
+				# 慢動作期間計時照常走，不吃玩家的秒數
+				_hit_slow_t -= dt
+				_step(dt * SHIELD_SLOW_FACTOR)
+				if state == State.PLAYING:
+					time += dt * (1.0 - SHIELD_SLOW_FACTOR)
+			else:
+				_step(dt)
+		State.DYING:
+			_dying_t -= dt
+			world_dt = 0.0 if DYING_TIME - _dying_t < HIT_FREEZE else dt * DYING_SLOW
+			zoom_to = 1.0 + DYING_ZOOM
+			_move_hazards(world_dt)
+			if _dying_t <= 0.0:
+				state = State.OVER
+				_show_over()
+				_play_music("soft")
+				if _new_record:
+					_sfx("record")
+	_update_toast(dt)
+	_update_particles(world_dt * 3.0 if state == State.DYING else dt)
+	_blast_t = maxf(0.0, _blast_t - dt)
+	_shake = maxf(0.0, _shake - dt * (26.0 if state == State.DYING else 40.0))
+	_flash = maxf(0.0, _flash - dt * 4.0)
+	_zoom = lerpf(_zoom, zoom_to, 1.0 - exp(-dt * 7.0))
+	queue_redraw()
+
+
+## run_seed 給數字就會每次生成一樣的局（跑存活表用），不給就隨機
+func start_game(run_seed := -1) -> void:
+	_license_button.visible = false
+	if run_seed < 0:
+		_rng.randomize()
+	else:
+		_rng.seed = run_seed
+	_reset_field()
+	state = State.PLAYING
+	_title_label.text = ""
+	_sub_label.text = ""
+	_time_label.visible = true
+	_result.visible = false
+	_result_ready = false
+	_sfx("start")
+	_play_music("game")
+
+
+func _reset_field() -> void:
+	time = 0.0
+	hazards.clear()
+	items.clear()
+	_particles.clear()
+	ppos = [Vector2(-90, 0), Vector2(90, 0)]
+	pvel = [Vector2.ZERO, Vector2.ZERO]
+	_spawn_t = 1.5
+	_wall_t = WALL_FROM * _rng.randf_range(1.0, 1.6)   # 第一排牆的時間打散，不讓大家死在同一秒
+	_item_t = ITEM_FROM
+	_slow_t = 0.0
+	_blast_t = 0.0
+	_shield = [false, false]
+	_grace = [0.0, 0.0]
+	_dead_index = -1
+	_new_record = false
+	_milestone_i = 0
+	_next_extra = 150
+	_toast_t = 0.0
+	_time_label.text = "0.0"
+
+
+func _step(dt: float) -> void:
+	time += dt
+	_time_label.text = "%.1f" % time
+	_check_milestone()
+
+	for i in 2:
+		var target := _move(i) * PLAYER_SPEED
+		pvel[i] = pvel[i].lerp(target, 1.0 - exp(-dt * 18.0))
+		ppos[i] += pvel[i] * dt
+		ppos[i] = ppos[i].limit_length(ARENA_R - PLAYER_R)
+		_grace[i] = maxf(0.0, _grace[i] - dt)
+
+	# 兩隻不能疊在一起當一隻玩，碰到會互相頂開
+	var between := ppos[1] - ppos[0]
+	var overlap := PLAYER_R * 2.0 - between.length()
+	if overlap > 0.0:
+		var push := (between.normalized() if between.length() > 0.01 else Vector2.RIGHT) * overlap * 0.5
+		ppos[0] -= push
+		ppos[1] += push
+		for i in 2:
+			ppos[i] = ppos[i].limit_length(ARENA_R - PLAYER_R)
+
+	# 慢動作只拖慢障礙物，角色和計時照常
+	_slow_t = maxf(0.0, _slow_t - dt)
+	var hdt := dt * (SLOW_FACTOR if _slow_t > 0.0 else 1.0)
+
+	_speed = diff.value("speed_permille", time) / 1000.0
+	_spawn_t -= hdt
+	if _spawn_t <= 0.0:
+		_spawn_one()
+		# 間隔抖 ±40%，不讓人靠固定節奏閉著眼睛玩
+		_spawn_t = diff.value("spawn_interval_ms", time) / 1000.0 * _rng.randf_range(0.6, 1.4)
+	_wall_t -= hdt
+	if _wall_t <= 0.0:
+		_spawn_wall()
+		_wall_t = diff.value("wall_interval_ms", time) / 1000.0 * _rng.randf_range(0.8, 1.2)
+	_item_t -= dt
+	if _item_t <= 0.0:
+		_spawn_item()
+		_item_t = _rng.randf_range(12.0, 15.0)
+
+	_move_hazards(hdt)
+	_update_items(dt)
+
+	for h in hazards:
+		if h.delay > 0.0 or h.dead:
+			continue
+		for i in 2:
+			if h.owner != -1 and h.owner != i:
+				continue
+			if h.pos.distance_to(ppos[i]) < h.r + PLAYER_R * HIT_SCALE:
+				if _grace[i] > 0.0:
+					continue
+				if _shield[i]:
+					_break_shield(i)
+					h.dead = true
+					break
+				_kill(i, ppos[i], "%s先被打到" % PLAYER_NAMES[i])
+				return
+
+
+func _move_hazards(dt: float) -> void:
+	var keep: Array[Hazard] = []
+	for h in hazards:
+		if h.dead:
+			continue
+		h.rot += h.spin * dt
+		if h.delay > 0.0:
+			h.delay -= dt
+			if h.delay <= 0.0 and h.kind == Kind.DART:
+				_sfx("dart_fire", -6.0)
+		else:
+			h.pos += h.vel * dt
+		var gone := h.pos.length() > ARENA_R + 220.0 and h.pos.dot(h.vel) > 0.0
+		if not gone:
+			keep.append(h)
+	hazards = keep
+
+
+func _break_shield(i: int) -> void:
+	_shield[i] = false
+	_grace[i] = SHIELD_GRACE
+	_shake = 10.0
+	_hit_slow_t = SHIELD_SLOW_TIME
+	_flash = 0.25
+	Input.vibrate_handheld(80, 0.6)
+	_sfx("shield_break")
+	_burst(ppos[i], SHIELD_COLOR, 12, 260.0)
+
+
+func _kill(i: int, at: Vector2, text: String) -> void:
+	_dead_index = i
+	_death_text = text
+	state = State.DYING
+	_dying_t = DYING_TIME
+	_hit_pos = at
+	_hit_slow_t = 0.0
+	_shake = 26.0
+	_flash = 0.7
+	_armed = false
+	_prev_best = best
+	_plays += 1
+	Input.vibrate_handheld(DEATH_VIBRATE_MS, 1.0)
+	_sfx("death")
+	_music.stop()
+	_music_name = ""
+	_burst(at, PLAYER_COLORS[i], 26, 420.0)
+	if time > best:
+		best = time
+		_new_record = true
+	_save_best()
+
+
+func _burst(at: Vector2, color: Color, count: int, speed: float) -> void:
+	for n in count:
+		_particles.append({
+			"pos": at,
+			"vel": Vector2.from_angle(randf() * TAU) * randf_range(speed * 0.2, speed),
+			"life": randf_range(0.4, 0.9),
+			"color": color,
+		})
+
+
+# ---------- 成就提醒 ----------
+
+func _check_milestone() -> void:
+	if _milestone_i < MILESTONES.size():
+		var m: Array = MILESTONES[_milestone_i]
+		if time >= m[0]:
+			_milestone_i += 1
+			_toast("%d 秒　%s" % [m[0], m[1]], TOAST_COLOR)
+			_sfx("milestone")
+	elif time >= _next_extra:
+		_toast("%d 秒　還在撐" % _next_extra, TOAST_COLOR)
+		_sfx("milestone")
+		_next_extra += 30
+
+
+func _toast(text: String, color: Color) -> void:
+	_toast_label.text = text
+	_toast_label.add_theme_color_override("font_color", color)
+	_toast_t = TOAST_TIME
+	Input.vibrate_handheld(30)
+
+
+func _update_toast(dt: float) -> void:
+	if _toast_t <= 0.0:
+		_toast_label.visible = false
+		return
+	if state == State.PLAYING:
+		_toast_t -= dt
+	var age := TOAST_TIME - _toast_t
+	# 跳出來時放大一下，最後半秒淡掉
+	var pop := 1.0 + 0.35 * maxf(0.0, 1.0 - age / 0.18)
+	_toast_label.visible = state == State.PLAYING or state == State.DYING
+	_toast_label.pivot_offset = _toast_label.size * 0.5
+	_toast_label.scale = Vector2(pop, pop)
+	_toast_label.modulate.a = clampf(_toast_t / 0.5, 0.0, 1.0)
+
+
+# ---------- 障礙物 ----------
+
+func _edge_point(extra: float) -> Vector2:
+	return Vector2.from_angle(_rng.randf() * TAU) * (ARENA_R + extra)
+
+
+func _next_target() -> Vector2:
+	# 輪流瞄兩隻角色，兩隻手都不能閒著
+	_aim_turn = 1 - _aim_turn
+	return ppos[_aim_turn]
+
+
+func _spawn_one() -> void:
+	var roll := _rng.randf()
+	if time > DART_FROM and roll < 0.22:
+		_spawn_dart()
+	elif time > MINE_FROM and roll < 0.45:
+		_spawn_mine()
+	elif time > COLORED_FROM and _rng.randf() < COLORED_CHANCE:
+		_aim_turn = 1 - _aim_turn
+		_spawn_spike(_aim_turn)
+	else:
+		_spawn_spike()
+
+
+## whose 給 0 或 1 就是認色尖刺：只傷同色那隻，另一隻可以直接穿過去
+func _spawn_spike(whose := -1) -> void:
+	var h := Hazard.new()
+	h.kind = Kind.SPIKE
+	h.r = 8.0
+	h.owner = whose
+	h.pos = _edge_point(90.0)
+	var target: Vector2
+	if whose != -1:
+		target = ppos[whose] + Vector2.from_angle(_rng.randf() * TAU) * _rng.randf_range(0.0, 50.0)
+	elif _rng.randf() < 0.5:
+		target = _next_target() + Vector2.from_angle(_rng.randf() * TAU) * _rng.randf_range(0.0, 70.0)
+	else:
+		target = Vector2.from_angle(_rng.randf() * TAU) * sqrt(_rng.randf()) * ARENA_R * 0.75
+	h.vel = (target - h.pos).normalized() * SPIKE_SPEED * _speed * _rng.randf_range(0.9, 1.1)
+	hazards.append(h)
+
+
+func _spawn_mine() -> void:
+	var h := Hazard.new()
+	h.kind = Kind.MINE
+	h.r = 18.0
+	h.pos = _edge_point(100.0)
+	var target := Vector2.from_angle(_rng.randf() * TAU) * sqrt(_rng.randf()) * ARENA_R * 0.7
+	h.vel = (target - h.pos).normalized() * MINE_SPEED * _speed
+	h.spin = _rng.randf_range(-2.0, 2.0)
+	hazards.append(h)
+
+
+func _spawn_dart() -> void:
+	var h := Hazard.new()
+	h.kind = Kind.DART
+	h.r = 7.0
+	h.pos = _edge_point(30.0)
+	h.delay = diff.value("dart_warn_ms", time) / 1000.0
+	h.vel = (_next_target() - h.pos).normalized() * DART_SPEED
+	hazards.append(h)
+	_sfx("dart_warn", -8.0)
+
+
+func _spawn_wall() -> void:
+	# 一整排尖刺掃過去，中間留一個缺口
+	var a := _rng.randf() * TAU
+	var dir := -Vector2.from_angle(a)
+	var side := dir.orthogonal()
+	var gap_slots := roundi(diff.value("wall_gap_slots", time))
+	var gap := _rng.randi_range(1, 14 - gap_slots)
+	var speed := WALL_SPEED * _speed
+	_sfx("wall", -4.0)
+	for slot in 15:
+		if slot >= gap and slot < gap + gap_slots:
+			continue
+		var h := Hazard.new()
+		h.kind = Kind.SPIKE
+		h.r = 8.0
+		h.pos = -dir * (ARENA_R + 90.0) + side * (slot - 7) * 40.0
+		h.vel = dir * speed
+		hazards.append(h)
+
+
+# ---------- 道具 ----------
+
+func _spawn_item(kind := -1) -> void:
+	var it := Item.new()
+	if kind == -1:
+		var roll := _rng.randf()
+		if roll < 0.5:
+			kind = ItemKind.SHIELD
+		elif roll < 0.75 or time < 30.0:
+			kind = ItemKind.SLOW
+		else:
+			kind = ItemKind.CLEAR
+	it.kind = kind
+	if kind == ItemKind.SHIELD:
+		_shield_turn = 1 - _shield_turn
+		it.owner = _shield_turn
+	# 故意放遠一點，要撿就得冒險跑過去
+	var best_pos := Vector2.ZERO
+	var best_score := -1.0
+	for n in 12:
+		var p := Vector2.from_angle(_rng.randf() * TAU) * sqrt(_rng.randf()) * ARENA_R * 0.8
+		var score: float
+		if it.owner != -1:
+			score = p.distance_to(ppos[it.owner])
+		else:
+			score = minf(p.distance_to(ppos[0]), p.distance_to(ppos[1]))
+		if score > best_score:
+			best_score = score
+			best_pos = p
+	it.pos = best_pos
+	items.append(it)
+	_sfx("item_appear", -4.0)
+
+
+func _update_items(dt: float) -> void:
+	var keep: Array[Item] = []
+	for it in items:
+		it.life -= dt
+		if it.life <= 0.0:
+			continue
+		var taken := false
+		for i in 2:
+			if it.owner != -1 and it.owner != i:
+				continue
+			if it.pos.distance_to(ppos[i]) < ITEM_R + PLAYER_R:
+				_pick(it, i)
+				taken = true
+				break
+		if not taken:
+			keep.append(it)
+	items = keep
+
+
+func _pick(it: Item, i: int) -> void:
+	Input.vibrate_handheld(30)
+	match it.kind:
+		ItemKind.SHIELD:
+			_shield[i] = true
+			_sfx("shield_get")
+			_burst(it.pos, PLAYER_COLORS[i], 8, 160.0)
+		ItemKind.SLOW:
+			_slow_t = SLOW_TIME
+			_sfx("slow")
+			_burst(it.pos, SLOW_COLOR, 8, 160.0)
+		ItemKind.CLEAR:
+			for h in hazards:
+				_burst(h.pos, SPIKE_COLOR, 3, 140.0)
+			hazards.clear()
+			_blast_t = 0.5
+			_sfx("clear")
+			_blast_pos = it.pos
+			_shake = 8.0
+
+
+# ---------- 聲音 ----------
+
+func _build_audio() -> void:
+	_music = AudioStreamPlayer.new()
+	add_child(_music)
+	for n in SFX_VOICES:
+		var p := AudioStreamPlayer.new()
+		add_child(p)
+		_sfx_players.append(p)
+	for sfx_name in SFX_NAMES:
+		var path: String = SFX_DIR + sfx_name + ".wav"
+		if ResourceLoader.exists(path):
+			_sfx_streams[sfx_name] = load(path)
+
+
+func _sfx(sfx_name: String, volume_db := 0.0) -> void:
+	if not _sfx_streams.has(sfx_name):
+		return
+	var p := _sfx_players[_sfx_next]
+	_sfx_next = (_sfx_next + 1) % SFX_VOICES
+	p.stream = _sfx_streams[sfx_name]
+	p.volume_db = volume_db - 6.0
+	p.play()
+
+
+func _play_music(track: String) -> void:
+	if track == _music_name:
+		return
+	var path := MUSIC_DIR + track + ".ogg"
+	if not ResourceLoader.exists(path):
+		return
+	var stream := load(path) as AudioStreamOggVorbis
+	stream.loop = true
+	_music_name = track
+	_music.stream = stream
+	_music.volume_db = MUSIC_TARGET - float(MUSIC_LOUDNESS.get(track, -18.0))
+	_music.play()
+
+
+# ---------- 畫面 ----------# ---------- 畫面 ----------
+
+func _update_particles(dt: float) -> void:
+	var keep: Array[Dictionary] = []
+	for p in _particles:
+		p.life -= dt
+		if p.life > 0.0:
+			p.pos += p.vel * dt
+			p.vel *= 1.0 - minf(1.0, dt * 3.0)
+			keep.append(p)
+	_particles = keep
+
+
+func _draw() -> void:
+	var size := get_viewport_rect().size
+	var center := size * 0.5 + Vector2(0, 16)
+	if _shake > 0.0:
+		center += Vector2(randf_range(-1, 1), randf_range(-1, 1)) * _shake
+	# 推近時讓被打到的那一點留在原地，不是往畫面中間拉
+	center -= _hit_pos * (_zoom - 1.0)
+	draw_set_transform(center, 0.0, Vector2(_zoom, _zoom))
+
+	var slow := _slow_t > 0.0
+	draw_circle(Vector2.ZERO, ARENA_R, ARENA_COLOR.lerp(SLOW_COLOR, 0.06) if slow else ARENA_COLOR)
+	draw_circle(Vector2.ZERO, ARENA_R * 0.5, INNER_COLOR.lerp(SLOW_COLOR, 0.06) if slow else INNER_COLOR)
+	draw_arc(Vector2.ZERO, ARENA_R, 0.0, TAU, 128, RING_COLOR, 3.0, true)
+	if slow:
+		# 外圈一段弧線倒數慢動作還剩多久
+		draw_arc(Vector2.ZERO, ARENA_R, -PI * 0.5, -PI * 0.5 + TAU * _slow_t / SLOW_TIME,
+			128, SLOW_COLOR, 5.0, true)
+
+	for it in items:
+		_draw_item(it)
+	for h in hazards:
+		_draw_hazard(h)
+	for i in 2:
+		if i != _dead_index:
+			_draw_player(i)
+	for p in _particles:
+		draw_circle(p.pos, 4.0 * clampf(p.life * 2.0, 0.0, 1.0), p.color)
+	if _blast_t > 0.0:
+		var k := 1.0 - _blast_t / 0.5
+		draw_arc(_blast_pos, maxf(1.0, k * ARENA_R * 2.0), 0.0, TAU, 96,
+			Color(ITEM_COLOR, 1.0 - k), 6.0, true)
+
+	if state == State.DYING:
+		# 被打到的位置往外擴一圈，慢動作裡看得出是哪裡中的
+		var k := clampf((DYING_TIME - _dying_t) / DYING_TIME, 0.0, 1.0)
+		draw_arc(_hit_pos, PLAYER_R + 70.0 * sqrt(k), 0.0, TAU, 48,
+			Color(CREAM, 1.0 - k), 3.0, true)
+
+	draw_set_transform(Vector2.ZERO)
+	if _flash > 0.0:
+		draw_rect(Rect2(Vector2.ZERO, size), Color(CREAM, minf(_flash, 0.6)))
+	_draw_sticks(size)
+
+
+func _draw_hazard(h: Hazard) -> void:
+	var dir := h.vel.normalized()
+	var n := dir.orthogonal()
+	match h.kind:
+		Kind.SPIKE:
+			var col := SPIKE_COLOR if h.owner == -1 else PLAYER_COLORS[h.owner]
+			draw_colored_polygon(PackedVector2Array([
+				h.pos + dir * h.r * 2.2,
+				h.pos - dir * h.r * 1.2 + n * h.r,
+				h.pos - dir * h.r * 1.2 - n * h.r,
+			]), col)
+		Kind.DART:
+			if h.delay > 0.0:
+				var blink := 0.25 + 0.2 * sin(_pulse * 30.0)
+				draw_dashed_line(h.pos, h.pos + dir * (ARENA_R * 2.0 + 60.0),
+					Color(DART_COLOR, blink), 2.0, 12.0)
+			draw_colored_polygon(PackedVector2Array([
+				h.pos + dir * h.r * 3.2,
+				h.pos - dir * h.r * 1.6 + n * h.r * 0.9,
+				h.pos - dir * h.r * 0.6,
+				h.pos - dir * h.r * 1.6 - n * h.r * 0.9,
+			]), DART_COLOR)
+		Kind.MINE:
+			var pts := PackedVector2Array()
+			for k in 16:
+				var rad := h.r * (1.35 if k % 2 == 0 else 0.85)
+				pts.append(h.pos + Vector2.from_angle(h.rot + k * TAU / 16.0) * rad)
+			draw_colored_polygon(pts, MINE_COLOR)
+			draw_circle(h.pos, h.r * 0.45, ARENA_COLOR)
+
+
+func _draw_item(it: Item) -> void:
+	var col := ITEM_COLOR if it.owner == -1 else PLAYER_COLORS[it.owner]
+	if it.life < 1.5:   # 快消失時閃爍
+		col.a = 0.35 + 0.65 * absf(sin(_pulse * 14.0))
+	var p := it.pos
+	draw_circle(p, ITEM_R, Color(col, 0.2 * col.a))
+	draw_arc(p, ITEM_R + 2.0 * sin(_pulse * 5.0), 0.0, TAU, 40, col, 3.0, true)
+	match it.kind:
+		ItemKind.SHIELD:
+			draw_colored_polygon(PackedVector2Array([
+				p + Vector2(0, -9), p + Vector2(8, -6), p + Vector2(8, 1),
+				p + Vector2(0, 10), p + Vector2(-8, 1), p + Vector2(-8, -6),
+			]), col)
+		ItemKind.SLOW:
+			draw_arc(p, 9.0, 0.0, TAU, 24, col, 2.5, true)
+			draw_line(p, p + Vector2(0, -7), col, 2.5, true)
+			draw_line(p, p + Vector2(5, 0), col, 2.5, true)
+		ItemKind.CLEAR:
+			for k in 8:
+				var ray := Vector2.from_angle(k * TAU / 8.0)
+				draw_line(p + ray * 4.0, p + ray * 11.0, col, 2.5, true)
+
+
+func _draw_player(i: int) -> void:
+	var p := ppos[i]
+	var col := PLAYER_COLORS[i]
+	if _grace[i] > 0.0 and sin(_pulse * 40.0) > 0.0:
+		col.a = 0.35
+	draw_circle(p, PLAYER_R * 1.9, Color(col, 0.16 * col.a))
+	draw_circle(p, PLAYER_R, col)
+	var look := pvel[i].limit_length(PLAYER_SPEED) / PLAYER_SPEED * 3.5
+	for sx in [-1.0, 1.0]:
+		draw_circle(p + look + Vector2(sx * 4.5, -2.0), 2.6, BG_COLOR)
+	if _shield[i]:
+		draw_arc(p, PLAYER_R + 7.0, 0.0, TAU, 40, SHIELD_COLOR, 3.0, true)
+
+
+func _draw_sticks(size: Vector2) -> void:
+	for i in 2:
+		var s := sticks[i]
+		var col := PLAYER_COLORS[i]
+		var home := _stick_home(i)
+		if s.touch != -1:
+			draw_arc(home, STICK_R, 0.0, TAU, 48, Color(col, 0.35), 3.0, true)
+			draw_circle(home + s.vec.limit_length(1.0) * STICK_R, 26.0, Color(col, 0.75))
+		else:
+			# 手沒放上去時閃一閃，告訴你拇指放哪
+			var a := 0.3 + 0.15 * sin(_pulse * 4.0)
+			draw_arc(home, STICK_R, 0.0, TAU, 48, Color(col, a), 3.0, true)
+			draw_circle(home, 26.0, Color(col, a * 0.6))
+
+
+# ---------- 文字 ----------
+
+func _build_ui() -> void:
+	var layer := CanvasLayer.new()
+	add_child(layer)
+
+	# 字型內嵌：iPhone 的蘋方從 iOS 18 起換了格式，Godot 可能畫不出來。加新的字要重跑 tools/font/subset_font.py
+	var font: Font = load(FONT_PATH)
+
+	_time_label = _make_label(font, 44)
+	_time_label.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	_time_label.offset_top = 4
+	layer.add_child(_time_label)
+
+	_toast_label = _make_label(font, 30)
+	_toast_label.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	_toast_label.offset_top = 70
+	_toast_label.visible = false
+	layer.add_child(_toast_label)
+
+	var box := VBoxContainer.new()
+	box.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	box.alignment = BoxContainer.ALIGNMENT_CENTER
+	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(box)
+
+	_title_label = _make_label(font, 76)
+	box.add_child(_title_label)
+	var gap := Control.new()   # 中間留空，不擋住兩隻角色
+	gap.custom_minimum_size = Vector2(0, 110)
+	gap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	box.add_child(gap)
+	_sub_label = _make_label(font, 28)
+	box.add_child(_sub_label)
+	_build_result(layer, font)
+	_build_license(layer, font)
+
+
+func _build_license(layer: CanvasLayer, font: Font) -> void:
+	_license = LicensePage.new()
+	_license.build(font)
+	add_child(_license)
+	_license_button = Button.new()
+	_license_button.text = "授權"
+	_license_button.focus_mode = Control.FOCUS_NONE
+	_license_button.add_theme_font_override("font", font)
+	_license_button.add_theme_font_size_override("font_size", 22)
+	for style_name in ["normal", "hover", "pressed"]:
+		_license_button.add_theme_stylebox_override(style_name, StyleBoxEmpty.new())
+	for color_name in ["font_color", "font_hover_color", "font_pressed_color"]:
+		_license_button.add_theme_color_override(color_name, Color(CREAM, 0.6))
+	# 放在右邊搖桿正下方，閃開瀏海、圓角和中間那條橫線
+	_license_button.anchor_left = 0.88
+	_license_button.anchor_right = 0.88
+	_license_button.anchor_top = 1.0
+	_license_button.anchor_bottom = 1.0
+	_license_button.offset_left = -60.0
+	_license_button.offset_right = 60.0
+	_license_button.offset_top = -96.0
+	_license_button.offset_bottom = -20.0
+	_license_button.pressed.connect(_license.open)
+	layer.add_child(_license_button)
+
+
+# ---------- 結算頁 ----------
+
+func _build_result(layer: CanvasLayer, font: Font) -> void:
+	_result = Control.new()
+	_result.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_result.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_result.visible = false
+	layer.add_child(_result)
+
+	_res_dim = ColorRect.new()
+	_res_dim.color = Color(BG_COLOR, 0.78)
+	_res_dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_res_dim.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_result.add_child(_res_dim)
+
+	_res_slide = CenterContainer.new()
+	_res_slide.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_res_slide.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_result.add_child(_res_slide)
+
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", _box(ARENA_COLOR, 28, CREAM, 3, 40, 22))
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_res_slide.add_child(panel)
+	var col := VBoxContainer.new()
+	col.add_theme_constant_override("separation", 8)
+	col.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.add_child(col)
+
+	_res_death = _plain_label(font, 24, CREAM)
+	col.add_child(_res_death)
+
+	var time_row := HBoxContainer.new()
+	time_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	time_row.add_theme_constant_override("separation", 20)
+	time_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	col.add_child(time_row)
+	_res_time = _plain_label(font, 80, CREAM)
+	time_row.add_child(_res_time)
+	_res_tag = PanelContainer.new()
+	_res_tag.add_theme_stylebox_override("panel", _box(ITEM_COLOR, 14, ITEM_COLOR, 0, 16, 4))
+	_res_tag.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_res_tag.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_res_tag.add_child(_plain_label(font, 26, BG_COLOR, "新紀錄"))
+	time_row.add_child(_res_tag)
+
+	_res_best = _plain_label(font, 24, CREAM)
+	col.add_child(_res_best)
+
+	var line := ColorRect.new()
+	line.color = INNER_COLOR
+	line.custom_minimum_size = Vector2(0, 2)
+	line.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	col.add_child(line)
+
+	_res_ach = _plain_label(font, 22, CREAM)
+	col.add_child(_res_ach)
+	var badges := HBoxContainer.new()
+	badges.alignment = BoxContainer.ALIGNMENT_CENTER
+	badges.add_theme_constant_override("separation", 8)
+	badges.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	col.add_child(badges)
+	for m in MILESTONES:
+		var badge := PanelContainer.new()
+		badge.custom_minimum_size = Vector2(118, 74)
+		badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var inner := VBoxContainer.new()
+		inner.alignment = BoxContainer.ALIGNMENT_CENTER
+		inner.add_theme_constant_override("separation", -2)
+		inner.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		badge.add_child(inner)
+		inner.add_child(_plain_label(font, 26, CREAM, "%d 秒" % m[0]))
+		inner.add_child(_plain_label(font, 18, CREAM, m[1]))
+		badges.add_child(badge)
+		_res_badges.append(badge)
+	_res_next = _plain_label(font, 22, ITEM_COLOR)
+	col.add_child(_res_next)
+
+	_res_button = Button.new()
+	_res_button.text = "再玩一次"
+	_res_button.focus_mode = Control.FOCUS_NONE
+	_res_button.custom_minimum_size = Vector2(340, 64)
+	_res_button.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_res_button.add_theme_font_override("font", font)
+	_res_button.add_theme_font_size_override("font_size", 30)
+	for style_name in ["normal", "hover", "pressed", "disabled"]:
+		var fill := PLAYER_COLORS[0].darkened(0.15) if style_name == "pressed" else PLAYER_COLORS[0]
+		_res_button.add_theme_stylebox_override(style_name, _box(fill, 20, fill, 0, 24, 8))
+	for color_name in ["font_color", "font_hover_color", "font_pressed_color", "font_disabled_color"]:
+		_res_button.add_theme_color_override(color_name, BG_COLOR)
+	_res_button.pressed.connect(func() -> void:
+		if state == State.OVER and _result_ready:
+			start_game())
+	col.add_child(_res_button)
+	var touch := OS.has_feature("mobile")
+	col.add_child(_plain_label(font, 20, Color(CREAM, 0.7),
+		"或是兩根拇指放上去" if touch else "或是按空白鍵"))
+
+
+func _box(fill: Color, radius: int, border: Color, border_w: int, pad_x: int, pad_y: int) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = fill
+	sb.border_color = border
+	sb.set_border_width_all(border_w)
+	sb.set_corner_radius_all(radius)
+	sb.content_margin_left = pad_x
+	sb.content_margin_right = pad_x
+	sb.content_margin_top = pad_y
+	sb.content_margin_bottom = pad_y
+	sb.anti_aliasing = true
+	return sb
+
+
+func _plain_label(font: Font, font_size: int, color: Color, text := "") -> Label:
+	var l := Label.new()
+	l.text = text
+	l.add_theme_font_override("font", font)
+	l.add_theme_font_size_override("font_size", font_size)
+	l.add_theme_color_override("font_color", color)
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return l
+
+
+func _set_badge(badge: PanelContainer, fill: Color, border: Color, text_color: Color) -> void:
+	badge.add_theme_stylebox_override("panel", _box(fill, 14, border, 2, 6, 4))
+	for l in badge.get_child(0).get_children():
+		(l as Label).add_theme_color_override("font_color", text_color)
+
+
+func _fill_result() -> void:
+	_res_death.text = _death_text
+	_res_death.add_theme_color_override("font_color", PLAYER_COLORS[_dead_index])
+	_res_tag.visible = _new_record
+	if not _new_record:
+		_res_best.text = "最佳 %.1f 秒　第 %d 局" % [best, _plays]
+	elif _prev_best > 0.0:
+		_res_best.text = "比之前的 %.1f 秒多撐了 %.1f 秒　第 %d 局" % [_prev_best, time - _prev_best, _plays]
+	else:
+		_res_best.text = "第一個紀錄　第 %d 局" % _plays
+
+	# 成就看最佳秒數：撐過就算拿到。這一局才第一次撐過的塗滿黃色
+	var got := 0
+	var fresh: Array[PanelContainer] = []
+	var next_text := "七個成就都拿到了"
+	for n in MILESTONES.size():
+		var need := float(MILESTONES[n][0])
+		var badge := _res_badges[n]
+		badge.scale = Vector2.ONE
+		if need <= best:
+			got += 1
+			if need > _prev_best:
+				_set_badge(badge, ITEM_COLOR, ITEM_COLOR, BG_COLOR)
+				fresh.append(badge)
+			else:
+				_set_badge(badge, ARENA_COLOR, ITEM_COLOR, ITEM_COLOR)
+		else:
+			_set_badge(badge, INNER_COLOR, INNER_COLOR, Color(CREAM, 0.4))
+			if got == n:
+				next_text = "下一個：撐過 %d 秒拿「%s」，這一局差 %.1f 秒" % [MILESTONES[n][0], MILESTONES[n][1], need - time]
+	_res_ach.text = "成就 %d／%d" % [got, MILESTONES.size()]
+	if not fresh.is_empty():
+		_res_ach.text += "　這一局新拿到 %d 個" % fresh.size()
+	_res_next.text = next_text
+
+	# 整塊從下面滑上來，停好才能按再玩一次，免得死掉那一下手還按著就直接重開
+	_result.visible = true
+	_result_ready = false
+	_res_button.disabled = true
+	_res_dim.modulate.a = 0.0
+	_res_slide.position.y = get_viewport_rect().size.y
+	var tw := create_tween()
+	tw.tween_property(_res_dim, "modulate:a", 1.0, 0.2)
+	tw.parallel().tween_property(_res_slide, "position:y", 0.0, RESULT_SLIDE_TIME) \
+		.set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.parallel().tween_method(func(v: float) -> void: _res_time.text = "%.1f 秒" % v,
+		0.0, time, RESULT_SLIDE_TIME + 0.25)
+	tw.tween_callback(func() -> void:
+		_result_ready = true
+		_res_button.disabled = false)
+	for badge in fresh:
+		tw.tween_callback(func() -> void: badge.pivot_offset = badge.size * 0.5)
+		tw.tween_property(badge, "scale", Vector2(1.25, 1.25), 0.09)
+		tw.tween_property(badge, "scale", Vector2.ONE, 0.12)
+
+
+func _make_label(font: Font, font_size: int) -> Label:
+	var l := Label.new()
+	l.add_theme_font_override("font", font)
+	l.add_theme_font_size_override("font_size", font_size)
+	l.add_theme_color_override("font_color", CREAM)
+	l.add_theme_color_override("font_outline_color", BG_COLOR)
+	l.add_theme_constant_override("outline_size", 10)
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return l
+
+
+func _show_ready() -> void:
+	_license_button.visible = true
+	_time_label.visible = false
+	_title_label.text = "左右為難"
+	var text := "左手管藍綠，右手管橘紅\n點一下畫面就開始"
+	if not OS.has_feature("mobile"):
+		text = "WASD 管藍綠，方向鍵管橘紅\n按空白鍵開始"
+	if best > 0.0:
+		text += "\n最佳 %.1f 秒" % best
+	_sub_label.text = text
+
+
+func _show_over() -> void:
+	_time_label.visible = false
+	_title_label.text = ""
+	_sub_label.text = ""
+	_fill_result()
+
+
+# ---------- 存檔 ----------
+
+func _load_best() -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load(SAVE_PATH) == OK:
+		best = float(cfg.get_value("score", "best", 0.0))
+		_plays = int(cfg.get_value("score", "plays", 0))
+
+
+func _save_best() -> void:
+	if not save_enabled:
+		return
+	var cfg := ConfigFile.new()
+	cfg.set_value("score", "best", best)
+	cfg.set_value("score", "plays", _plays)
+	cfg.save(SAVE_PATH)
