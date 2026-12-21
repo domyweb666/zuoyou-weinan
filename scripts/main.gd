@@ -4,22 +4,19 @@ extends Node2D
 const ARENA_R := 310.0
 const PLAYER_R := 13.0
 const HIT_SCALE := 0.8          # 判定比看到的小一點，擦邊不算
-const PLAYER_SPEED := 340.0
-const PLAYER_RESPONSE := 50.0     # 越大越跟手：50 約 50 毫秒到九成速，太大會一格一格跳
+const PLAYER_SPEED := 375.0        # 勻速：一推就是這個速度，放開就停，沒有加減速
 const STICK_R := 70.0             # 畫出來的大小
-const STICK_THROW := 40.0         # 拇指滑這麼遠就是全速
-const DEAD_ZONE := 0.12
+const STICK_THROW := 24.0         # 中心點離拇指最遠這麼多，越小往回滑越快轉向
+const DEAD_ZONE := 0.2            # 拇指離中心不到這個比例不算推（約 5 像素）
 const STICK_GRAB := 2.2          # 手指落在搖桿半徑的幾倍內算按到
 const SAVE_PATH := "user://save.cfg"
+const TRAIL_LEN := 10            # 角色尾巴留幾格。舊手機掉格可以調小
 
 const PLAYER_COLORS: Array[Color] = [Color("20a5a6"), Color("dd5639")]
 const PLAYER_NAMES: Array[String] = ["藍綠（左手）", "橘紅（右手）"]
 # 色票來自 Baldur - Neon Darkness，延伸出場地兩階與獎勵黃
 const BG_COLOR := Color("0f1b26")
 const CREAM := Color("f5e8d1")
-const ARENA_COLOR := Color("20344d")
-const INNER_COLOR := Color("293e55")
-const RING_COLOR := Color("20a5a6")
 # 奶油白＝兩隻都會傷；角色的顏色＝只跟那隻有關；黃色＝好東西
 const SPIKE_COLOR := CREAM
 const MINE_COLOR := CREAM
@@ -124,6 +121,8 @@ var items: Array[Item] = []
 var sticks: Array[Stick] = [Stick.new(), Stick.new()]
 var override_moves: Array = []   # 自動試玩用：塞兩個 Vector2 就不讀搖桿
 var diff := Difficulty.new()
+var backdrop := Backdrop.new()
+var touch_ui := OS.has_feature("mobile")   # 手機才提示「按住這裡」；電腦用鍵盤
 var save_enabled := true         # 自動試玩會關掉，免得蓋掉真的紀錄
 
 var _rng := RandomNumberGenerator.new()
@@ -147,6 +146,11 @@ var _new_record := false
 var _particles: Array[Dictionary] = []
 var _pulse := 0.0
 var _milestone_i := 0
+var _trail: Array[PackedVector2Array] = [PackedVector2Array(), PackedVector2Array()]   # 角色走過的位置，畫尾巴用
+var _mile_fx := 0.0              # 拿到成就後從 1 退到 0，畫那一下的效果用
+var _stage := 0                  # 拿到幾個成就了，背景照這個換色
+var _font: Font
+var _world := Transform2D.IDENTITY   # 這一格場地畫在畫面的哪裡
 var _next_extra := 150
 var _toast_t := 0.0
 var _hit_pos := Vector2.ZERO
@@ -168,7 +172,7 @@ var _license: LicensePage
 var _license_button: Button
 var _time_label: Label
 var _toast_label: Label
-var _title_label: Label
+var _title_label: RichTextLabel
 var _sub_label: Label
 var _result: Control
 var _res_dim: ColorRect
@@ -176,11 +180,11 @@ var _res_slide: CenterContainer
 var _res_death: Label
 var _res_time: Label
 var _res_tag: PanelContainer
+var _res_burst: Burst
 var _res_best: Label
-var _res_ach: Label
+var _res_line: ResultTimeline
 var _res_next: Label
 var _res_button: Button
-var _res_badges: Array[PanelContainer] = []
 
 
 func _ready() -> void:
@@ -255,8 +259,9 @@ func _move(i: int) -> Vector2:
 		return (override_moves[i] as Vector2).limit_length(1.0)
 	var v := sticks[i].vec
 	if v.length() < DEAD_ZONE:
-		v = _keyboard(i)
-	return v.limit_length(1.0)
+		return _keyboard(i)
+	# 推多推少都是同一個速度，搖桿只管方向
+	return v.normalized()
 
 
 func _stick_home(i: int) -> Vector2:
@@ -278,9 +283,7 @@ func _wants_start() -> bool:
 		return false
 	if Input.is_physical_key_pressed(KEY_SPACE):
 		return true
-	# 開始畫面點哪裡都開始；結算頁要兩根拇指都放上去（或按按鈕），免得手滑就重開
-	if state == State.READY:
-		return not _touches.is_empty()
+	# 開始畫面和結算頁都要兩根拇指放上搖桿才開始（結算頁也能按按鈕），手一放上去就是玩的姿勢
 	return sticks[0].touch != -1 and sticks[1].touch != -1
 
 
@@ -288,11 +291,14 @@ func _wants_start() -> bool:
 
 func _process(dt: float) -> void:
 	_pulse += dt
+	backdrop.update(dt)
 	var world_dt := dt
 	var zoom_to := 1.0
 	_music.pitch_scale = lerpf(_music.pitch_scale, 0.8 if _slow_t > 0.0 and state == State.PLAYING else 1.0, minf(1.0, dt * 6.0))
 	match state:
 		State.READY, State.OVER:
+			if state == State.READY:
+				_idle_orbit()
 			if not _armed and not _any_input():
 				_armed = true
 			if _armed and _wants_start() and (state == State.READY or _result_ready):
@@ -322,8 +328,22 @@ func _process(dt: float) -> void:
 	_blast_t = maxf(0.0, _blast_t - dt)
 	_shake = maxf(0.0, _shake - dt * (26.0 if state == State.DYING else 40.0))
 	_flash = maxf(0.0, _flash - dt * 4.0)
+	_mile_fx = maxf(0.0, _mile_fx - dt * 1.8)
+	_time_label.self_modulate = backdrop.beam.lerp(Color.WHITE, 0.45)
 	_zoom = lerpf(_zoom, zoom_to, 1.0 - exp(-dt * 7.0))
 	queue_redraw()
+
+
+## 開始畫面上兩隻角色各自在自己那一邊慢慢晃，讓畫面是活的（藍綠永遠在左、橘紅在右）
+func _idle_orbit() -> void:
+	for i in 2:
+		var a := _pulse * 0.9 + i * 2.1
+		var to := Vector2((-110.0 if i == 0 else 110.0) + cos(a) * 24.0, sin(a * 1.3) * 16.0)
+		pvel[i] = (to - ppos[i]).limit_length(1.0) * PLAYER_SPEED
+		ppos[i] = to
+		_trail[i].append(to)
+		if _trail[i].size() > TRAIL_LEN:
+			_trail[i].remove_at(0)
 
 
 ## run_seed 給數字就會每次生成一樣的局（跑存活表用），不給就隨機
@@ -352,6 +372,7 @@ func _reset_field() -> void:
 	_particles.clear()
 	ppos = [Vector2(-90, 0), Vector2(90, 0)]
 	pvel = [Vector2.ZERO, Vector2.ZERO]
+	_trail = [PackedVector2Array(), PackedVector2Array()]
 	_spawn_t = 1.5
 	_wall_t = WALL_FROM * _rng.randf_range(1.0, 1.6)   # 第一排牆的時間打散，不讓大家死在同一秒
 	_item_t = ITEM_FROM
@@ -364,20 +385,24 @@ func _reset_field() -> void:
 	_milestone_i = 0
 	_next_extra = 150
 	_toast_t = 0.0
-	_time_label.text = "0.0"
+	_stage = 0
+	_mile_fx = 0.0
+	backdrop.set_stage(0)
+	_update_top_line()
 
 
 func _step(dt: float) -> void:
 	time += dt
-	_time_label.text = "%.1f" % time
 	_check_milestone()
 
 	for i in 2:
-		var target := _move(i) * PLAYER_SPEED
-		pvel[i] = pvel[i].lerp(target, 1.0 - exp(-dt * PLAYER_RESPONSE))
+		pvel[i] = _move(i) * PLAYER_SPEED
 		ppos[i] += pvel[i] * dt
 		ppos[i] = ppos[i].limit_length(ARENA_R - PLAYER_R)
 		_grace[i] = maxf(0.0, _grace[i] - dt)
+		_trail[i].append(ppos[i])
+		if _trail[i].size() > TRAIL_LEN:
+			_trail[i].remove_at(0)
 
 	# 兩隻不能疊在一起當一隻玩，碰到會互相頂開
 	var between := ppos[1] - ppos[0]
@@ -498,11 +523,40 @@ func _check_milestone() -> void:
 		if time >= m[0]:
 			_milestone_i += 1
 			_toast("%d 秒　%s" % [m[0], m[1]], TOAST_COLOR)
-			_sfx("milestone")
+			_next_stage()
 	elif time >= _next_extra:
 		_toast("%d 秒　還在撐" % _next_extra, TOAST_COLOR)
-		_sfx("milestone")
 		_next_extra += 30
+		_next_stage()
+
+
+func _next_stage() -> void:
+	_sfx("milestone")
+	_mile_fx = 1.0
+	backdrop.boost = 1.0
+	_stage += 1
+	backdrop.set_stage(_stage)
+	_update_top_line()
+
+
+## 上一個成就與下一個成就的秒數，外圈黃弧照這段畫進度
+func _milestone_span() -> Vector2:
+	if _milestone_i < MILESTONES.size():
+		var from: float = MILESTONES[_milestone_i - 1][0] if _milestone_i > 0 else 0.0
+		return Vector2(from, MILESTONES[_milestone_i][0])
+	return Vector2(_next_extra - 30, _next_extra)
+
+
+func _update_top_line() -> void:
+	var text := ""
+	if best > 0.0:
+		text = "最佳 %.1f　　" % best
+	if _milestone_i < MILESTONES.size():
+		var m: Array = MILESTONES[_milestone_i]
+		text += "下一個　%d 秒 %s" % [m[0], m[1]]
+	else:
+		text += "下一個　%d 秒" % _next_extra
+	_time_label.text = text
 
 
 func _toast(text: String, color: Color) -> void:
@@ -513,6 +567,7 @@ func _toast(text: String, color: Color) -> void:
 
 
 func _update_toast(dt: float) -> void:
+	_time_label.modulate.a = 1.0
 	if _toast_t <= 0.0:
 		_toast_label.visible = false
 		return
@@ -522,6 +577,7 @@ func _update_toast(dt: float) -> void:
 	# 跳出來時放大一下，最後半秒淡掉
 	var pop := 1.0 + 0.35 * maxf(0.0, 1.0 - age / 0.18)
 	_toast_label.visible = state == State.PLAYING or state == State.DYING
+	_time_label.modulate.a = 0.0   # 成就名稱跳出來的時候蓋掉上方那行小字
 	_toast_label.pivot_offset = _toast_label.size * 0.5
 	_toast_label.scale = Vector2(pop, pop)
 	_toast_label.modulate.a = clampf(_toast_t / 0.5, 0.0, 1.0)
@@ -740,21 +796,16 @@ func _update_particles(dt: float) -> void:
 
 func _draw() -> void:
 	var size := get_viewport_rect().size
+	backdrop.draw(self, size)
 	var center := size * 0.5 + Vector2(0, 16)
 	if _shake > 0.0:
 		center += Vector2(randf_range(-1, 1), randf_range(-1, 1)) * _shake
 	# 推近時讓被打到的那一點留在原地，不是往畫面中間拉
 	center -= _hit_pos * (_zoom - 1.0)
-	draw_set_transform(center, 0.0, Vector2(_zoom, _zoom))
+	_world = Transform2D(0.0, Vector2(_zoom, _zoom), 0.0, center)
+	draw_set_transform_matrix(_world)
 
-	var slow := _slow_t > 0.0
-	draw_circle(Vector2.ZERO, ARENA_R, ARENA_COLOR.lerp(SLOW_COLOR, 0.06) if slow else ARENA_COLOR)
-	draw_circle(Vector2.ZERO, ARENA_R * 0.5, INNER_COLOR.lerp(SLOW_COLOR, 0.06) if slow else INNER_COLOR)
-	draw_arc(Vector2.ZERO, ARENA_R, 0.0, TAU, 128, RING_COLOR, 3.0, true)
-	if slow:
-		# 外圈一段弧線倒數慢動作還剩多久
-		draw_arc(Vector2.ZERO, ARENA_R, -PI * 0.5, -PI * 0.5 + TAU * _slow_t / SLOW_TIME,
-			128, SLOW_COLOR, 5.0, true)
+	_draw_arena()
 
 	for it in items:
 		_draw_item(it)
@@ -764,7 +815,8 @@ func _draw() -> void:
 		if i != _dead_index:
 			_draw_player(i)
 	for p in _particles:
-		draw_circle(p.pos, 4.0 * clampf(p.life * 2.0, 0.0, 1.0), p.color)
+		var ps := 7.0 * clampf(p.life * 2.0, 0.0, 1.0)
+		draw_rect(Rect2(p.pos - Vector2(ps, ps) * 0.5, Vector2(ps, ps)), p.color)
 	if _blast_t > 0.0:
 		var k := 1.0 - _blast_t / 0.5
 		draw_arc(_blast_pos, maxf(1.0, k * ARENA_R * 2.0), 0.0, TAU, 96,
@@ -782,35 +834,102 @@ func _draw() -> void:
 	_draw_sticks(size)
 
 
+## 場地是一塊被光打亮的圓，裡面不畫紋路，免得尖刺看不清楚
+func _draw_arena() -> void:
+	var light := backdrop.beam.lerp(SLOW_COLOR, 0.25) if _slow_t > 0.0 else backdrop.beam
+	draw_circle(Vector2.ZERO, ARENA_R, Color(light, 0.13))
+	# 中間再亮一點，往外淡掉
+	for k in 6:
+		draw_circle(Vector2(0, -18), ARENA_R * (0.62 - k * 0.08), Color(light, 0.016))
+	# 奶油白只留給會痛的東西，場地邊線和大秒數用背景那套的光色
+	draw_arc(Vector2.ZERO, ARENA_R, 0.0, TAU, 128, Color(light, 0.4), 2.0, true)
+	if state != State.PLAYING and state != State.DYING:
+		return
+	_draw_big_time()
+	# 外圈黃弧＝離下一個成就還多久，繞滿一圈就是拿到
+	var span := _milestone_span()
+	var k := clampf((time - span.x) / (span.y - span.x), 0.0, 1.0)
+	if k > 0.002:
+		var to := -PI * 0.5 + TAU * k
+		draw_arc(Vector2.ZERO, ARENA_R, -PI * 0.5, to, 128, Color(ITEM_COLOR, 0.2), 13.0, true)
+		draw_arc(Vector2.ZERO, ARENA_R, -PI * 0.5, to, 128, ITEM_COLOR, 5.0, true)
+		draw_circle(Vector2.from_angle(to) * ARENA_R, 5.0, ITEM_COLOR.lightened(0.5))
+	# 拿到成就的那一下：整圈閃黃、往外擴一圈
+	if _mile_fx > 0.0:
+		var f := 1.0 - _mile_fx
+		draw_arc(Vector2.ZERO, ARENA_R, 0.0, TAU, 128, Color(ITEM_COLOR, _mile_fx * 0.9), 5.0 + 6.0 * _mile_fx, true)
+		draw_arc(Vector2.ZERO, ARENA_R + 90.0 * sqrt(f), 0.0, TAU, 128, Color(ITEM_COLOR, _mile_fx * 0.6), 4.0, true)
+
+
+## 場地中間的半透明大秒數。每個數字占一樣寬，跳動時才不會左右晃
+func _draw_big_time() -> void:
+	var text := "%.1f" % time
+	# 拿到成就時彈大一下
+	var px := int((240 if time < 100.0 else 190) * (1.0 + 0.16 * _mile_fx * _mile_fx))
+	var digit_w := _font.get_string_size("0", HORIZONTAL_ALIGNMENT_LEFT, -1, px).x
+	var dot_w := digit_w * 0.5
+	var x := -(digit_w * (text.length() - 1) + dot_w) * 0.5
+	var col := Color(backdrop.beam.lerp(Color.WHITE, 0.35).lerp(ITEM_COLOR, _mile_fx), 0.2 + 0.3 * _mile_fx)
+	for ch in text:
+		var cell := dot_w if ch == "." else digit_w
+		var glyph_w := _font.get_string_size(ch, HORIZONTAL_ALIGNMENT_LEFT, -1, px).x
+		draw_string(_font, Vector2(x + (cell - glyph_w) * 0.5, px * 0.36), ch, HORIZONTAL_ALIGNMENT_LEFT, -1, px, col)
+		x += cell
+
+
 func _draw_hazard(h: Hazard) -> void:
 	var dir := h.vel.normalized()
 	var n := dir.orthogonal()
 	match h.kind:
 		Kind.SPIKE:
 			var col := SPIKE_COLOR if h.owner == -1 else PLAYER_COLORS[h.owner]
-			draw_colored_polygon(PackedVector2Array([
-				h.pos + dir * h.r * 2.2,
-				h.pos - dir * h.r * 1.2 + n * h.r,
-				h.pos - dir * h.r * 1.2 - n * h.r,
-			]), col)
+			# 後面拖殘影，飛越快拖越長，一眼看得出往哪飛
+			_tail(h.pos - dir * h.r * 1.2, dir, n, h.r, h.r * 5.0 * clampf(h.vel.length() / SPIKE_SPEED, 0.6, 1.8), col)
+			_spike(h.pos, dir, n, h.r, col)
 		Kind.DART:
 			if h.delay > 0.0:
-				var blink := 0.25 + 0.2 * sin(_pulse * 30.0)
-				draw_dashed_line(h.pos, h.pos + dir * (ARENA_R * 2.0 + 60.0),
-					Color(DART_COLOR, blink), 2.0, 12.0)
-			draw_colored_polygon(PackedVector2Array([
-				h.pos + dir * h.r * 3.2,
-				h.pos - dir * h.r * 1.6 + n * h.r * 0.9,
-				h.pos - dir * h.r * 0.6,
-				h.pos - dir * h.r * 1.6 - n * h.r * 0.9,
-			]), DART_COLOR)
+				# 預告是一道光，越接近射出越亮
+				var k := clampf(1.0 - h.delay / 0.8, 0.2, 1.0)
+				var to := h.pos + dir * (ARENA_R * 2.0 + 60.0)
+				draw_line(h.pos, to, Color(DART_COLOR, 0.07 * k), 14.0, true)
+				draw_line(h.pos, to, Color(DART_COLOR, 0.2 + 0.35 * k), 2.0, true)
+			else:
+				_tail(h.pos - dir * h.r * 0.6, dir, n, h.r * 0.9, h.r * 14.0, DART_COLOR)
+			_dart(h.pos, dir, n, h.r, DART_COLOR)
 		Kind.MINE:
+			draw_circle(h.pos, h.r * 2.2, Color(MINE_COLOR, 0.05))
+			draw_circle(h.pos, h.r * 1.7, Color(MINE_COLOR, 0.07))
 			var pts := PackedVector2Array()
 			for k in 16:
 				var rad := h.r * (1.35 if k % 2 == 0 else 0.85)
 				pts.append(h.pos + Vector2.from_angle(h.rot + k * TAU / 16.0) * rad)
 			draw_colored_polygon(pts, MINE_COLOR)
-			draw_circle(h.pos, h.r * 0.45, ARENA_COLOR)
+			draw_circle(h.pos, h.r * 0.45, backdrop.bottom)
+
+
+## 一道往後淡出去的殘影，從 at 往後拖 length 這麼長
+func _tail(at: Vector2, dir: Vector2, n: Vector2, half_w: float, length: float, col: Color) -> void:
+	var off := Color(col, 0.0)
+	draw_polygon(
+		PackedVector2Array([at + n * half_w, at - n * half_w, at - dir * length]),
+		PackedColorArray([Color(col, 0.32), Color(col, 0.32), off]))
+
+
+func _spike(at: Vector2, dir: Vector2, n: Vector2, r: float, col: Color) -> void:
+	draw_colored_polygon(PackedVector2Array([
+		at + dir * r * 2.2,
+		at - dir * r * 1.2 + n * r,
+		at - dir * r * 1.2 - n * r,
+	]), col)
+
+
+func _dart(at: Vector2, dir: Vector2, n: Vector2, r: float, col: Color) -> void:
+	draw_colored_polygon(PackedVector2Array([
+		at + dir * r * 3.2,
+		at - dir * r * 1.6 + n * r * 0.9,
+		at - dir * r * 0.6,
+		at - dir * r * 1.6 - n * r * 0.9,
+	]), col)
 
 
 func _draw_item(it: Item) -> void:
@@ -818,6 +937,12 @@ func _draw_item(it: Item) -> void:
 	if it.life < 1.5:   # 快消失時閃爍
 		col.a = 0.35 + 0.65 * absf(sin(_pulse * 14.0))
 	var p := it.pos
+	# 出現時從小放大
+	var grow := clampf((ITEM_LIFE - it.life) / 0.15, 0.0, 1.0)
+	draw_set_transform_matrix(_world * Transform2D(0.0, Vector2(grow, grow), 0.0, p))
+	p = Vector2.ZERO
+	var breath := 0.5 + 0.5 * sin(_pulse * 3.0)
+	draw_circle(p, ITEM_R * (1.9 + 0.3 * breath), Color(col, (0.05 + 0.05 * breath) * col.a))
 	draw_circle(p, ITEM_R, Color(col, 0.2 * col.a))
 	draw_arc(p, ITEM_R + 2.0 * sin(_pulse * 5.0), 0.0, TAU, 40, col, 3.0, true)
 	match it.kind:
@@ -834,6 +959,7 @@ func _draw_item(it: Item) -> void:
 			for k in 8:
 				var ray := Vector2.from_angle(k * TAU / 8.0)
 				draw_line(p + ray * 4.0, p + ray * 11.0, col, 2.5, true)
+	draw_set_transform_matrix(_world)
 
 
 func _draw_player(i: int) -> void:
@@ -841,13 +967,39 @@ func _draw_player(i: int) -> void:
 	var col := PLAYER_COLORS[i]
 	if _grace[i] > 0.0 and sin(_pulse * 40.0) > 0.0:
 		col.a = 0.35
-	draw_circle(p, PLAYER_R * 1.9, Color(col, 0.16 * col.a))
+	# 尾巴：走過的位置越舊越小越淡
+	var count := _trail[i].size()
+	for k in count:
+		var f := float(k + 1) / float(count + 1)
+		draw_circle(_trail[i][k], PLAYER_R * (0.35 + 0.6 * f), Color(col, 0.22 * f * col.a))
+	# 沒有外框，自己發光
+	draw_circle(p, PLAYER_R * 3.0, Color(col, 0.05 * col.a))
+	draw_circle(p, PLAYER_R * 2.2, Color(col, 0.09 * col.a))
+	draw_circle(p, PLAYER_R * 1.6, Color(col, 0.14 * col.a))
 	draw_circle(p, PLAYER_R, col)
-	var look := pvel[i].limit_length(PLAYER_SPEED) / PLAYER_SPEED * 3.5
+	var look := _look_dir(i) * 3.5
 	for sx in [-1.0, 1.0]:
 		draw_circle(p + look + Vector2(sx * 4.5, -2.0), 2.6, BG_COLOR)
 	if _shield[i]:
 		draw_arc(p, PLAYER_R + 7.0, 0.0, TAU, 40, SHIELD_COLOR, 3.0, true)
+	if _slow_t > 0.0:
+		# 慢動作還剩多久，畫在角色身上
+		draw_arc(p, PLAYER_R + 13.0, -PI * 0.5, -PI * 0.5 + TAU * _slow_t / SLOW_TIME,
+			32, SLOW_COLOR, 3.0, true)
+
+
+## 眼睛看最近一個會傷到自己的東西；附近沒有就看前進的方向
+func _look_dir(i: int) -> Vector2:
+	var best_d := 220.0
+	var dir := pvel[i] / PLAYER_SPEED
+	for h in hazards:
+		if h.delay > 0.0 or (h.owner != -1 and h.owner != i):
+			continue
+		var d := ppos[i].distance_to(h.pos)
+		if d < best_d:
+			best_d = d
+			dir = (h.pos - ppos[i]) / maxf(d, 0.01)
+	return dir.limit_length(1.0)
 
 
 func _draw_sticks(size: Vector2) -> void:
@@ -856,13 +1008,23 @@ func _draw_sticks(size: Vector2) -> void:
 		var col := PLAYER_COLORS[i]
 		var home := _stick_home(i)
 		if s.touch != -1:
-			draw_arc(home, STICK_R, 0.0, TAU, 48, Color(col, 0.35), 3.0, true)
-			draw_circle(home + s.vec.limit_length(1.0) * STICK_R, 26.0, Color(col, 0.75))
+			# 底盤很淡，拇指那顆是實心的；有在推的時候外圈亮起來
+			var pushing := s.vec.length() >= DEAD_ZONE
+			draw_circle(home, STICK_R, Color(col, 0.1))
+			draw_arc(home, STICK_R, 0.0, TAU, 48, Color(col, 0.75 if pushing else 0.35), 2.5, true)
+			var knob := home + s.vec.limit_length(1.0) * (STICK_R - 26.0)
+			draw_circle(knob, 34.0, Color(col, 0.18))
+			draw_circle(knob, 26.0, Color(col, 0.9))
 		else:
 			# 手沒放上去時閃一閃，告訴你拇指放哪
 			var a := 0.3 + 0.15 * sin(_pulse * 4.0)
-			draw_arc(home, STICK_R, 0.0, TAU, 48, Color(col, a), 3.0, true)
+			draw_circle(home, STICK_R, Color(col, 0.06))
+			draw_arc(home, STICK_R, 0.0, TAU, 48, Color(col, a), 2.5, true)
 			draw_circle(home, 26.0, Color(col, a * 0.6))
+			if touch_ui and state == State.READY:
+				var hint := "按住這裡"
+				var w := _font.get_string_size(hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 22).x
+				draw_string(_font, home + Vector2(-w * 0.5, STICK_R + 34.0), hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color(col, 0.55 + a))
 
 
 # ---------- 文字 ----------
@@ -873,15 +1035,19 @@ func _build_ui() -> void:
 
 	# 字型內嵌：iPhone 的蘋方從 iOS 18 起換了格式，Godot 可能畫不出來。加新的字要重跑 tools/font/subset_font.py
 	var font: Font = load(FONT_PATH)
+	_font = font
 
-	_time_label = _make_label(font, 44)
+	# 上方一行小字：最佳紀錄與下一個成就。秒數本身畫在場地中間
+	_time_label = _make_label(font, 22)
+	_time_label.add_theme_color_override("font_color", Color(1, 1, 1, 0.85))   # 實際顏色每格跟著背景的光色走
+	_time_label.add_theme_constant_override("outline_size", 0)
 	_time_label.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
-	_time_label.offset_top = 4
+	_time_label.offset_top = 14
 	layer.add_child(_time_label)
 
 	_toast_label = _make_label(font, 30)
 	_toast_label.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
-	_toast_label.offset_top = 70
+	_toast_label.offset_top = 6
 	_toast_label.visible = false
 	layer.add_child(_toast_label)
 
@@ -891,7 +1057,16 @@ func _build_ui() -> void:
 	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(box)
 
-	_title_label = _make_label(font, 76)
+	# 「左」用左手那隻的顏色、「右」用右手那隻的，四個字就講完玩法
+	_title_label = RichTextLabel.new()
+	_title_label.bbcode_enabled = true
+	_title_label.fit_content = true
+	_title_label.scroll_active = false
+	_title_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	_title_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_title_label.add_theme_font_override("normal_font", font)
+	_title_label.add_theme_font_size_override("normal_font_size", 92)
+	_title_label.add_theme_color_override("default_color", CREAM)
 	box.add_child(_title_label)
 	var gap := Control.new()   # 中間留空，不擋住兩隻角色
 	gap.custom_minimum_size = Vector2(0, 110)
@@ -939,7 +1114,7 @@ func _build_result(layer: CanvasLayer, font: Font) -> void:
 	layer.add_child(_result)
 
 	_res_dim = ColorRect.new()
-	_res_dim.color = Color(BG_COLOR, 0.78)
+	_res_dim.color = Color(Color("0a0812"), 0.78)
 	_res_dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_res_dim.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_result.add_child(_res_dim)
@@ -950,15 +1125,16 @@ func _build_result(layer: CanvasLayer, font: Font) -> void:
 	_result.add_child(_res_slide)
 
 	var panel := PanelContainer.new()
-	panel.add_theme_stylebox_override("panel", _box(ARENA_COLOR, 28, CREAM, 3, 40, 22))
+	# 沒有卡片框，字直接放在壓暗的場景上
+	panel.add_theme_stylebox_override("panel", _box(Color(0, 0, 0, 0), 0, Color(0, 0, 0, 0), 0, 40, 6))
 	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_res_slide.add_child(panel)
 	var col := VBoxContainer.new()
-	col.add_theme_constant_override("separation", 8)
+	col.add_theme_constant_override("separation", 10)
 	col.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	panel.add_child(col)
 
-	_res_death = _plain_label(font, 24, CREAM)
+	_res_death = _plain_label(font, 26, CREAM)
 	col.add_child(_res_death)
 
 	var time_row := HBoxContainer.new()
@@ -966,7 +1142,11 @@ func _build_result(layer: CanvasLayer, font: Font) -> void:
 	time_row.add_theme_constant_override("separation", 20)
 	time_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	col.add_child(time_row)
-	_res_time = _plain_label(font, 80, CREAM)
+	_res_time = _plain_label(font, 124, CREAM)
+	_res_burst = Burst.new()
+	_res_burst.show_behind_parent = true
+	_res_time.add_child(_res_burst)
+	_res_time.add_theme_constant_override("line_spacing", -20)
 	time_row.add_child(_res_time)
 	_res_tag = PanelContainer.new()
 	_res_tag.add_theme_stylebox_override("panel", _box(ITEM_COLOR, 14, ITEM_COLOR, 0, 16, 4))
@@ -978,32 +1158,13 @@ func _build_result(layer: CanvasLayer, font: Font) -> void:
 	_res_best = _plain_label(font, 24, CREAM)
 	col.add_child(_res_best)
 
-	var line := ColorRect.new()
-	line.color = INNER_COLOR
-	line.custom_minimum_size = Vector2(0, 2)
-	line.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	col.add_child(line)
-
-	_res_ach = _plain_label(font, 22, CREAM)
-	col.add_child(_res_ach)
-	var badges := HBoxContainer.new()
-	badges.alignment = BoxContainer.ALIGNMENT_CENTER
-	badges.add_theme_constant_override("separation", 8)
-	badges.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	col.add_child(badges)
+	# 成就：一條時間線，七個點，這一局走到哪一目了然
+	_res_line = ResultTimeline.new()
+	_res_line.font = font
+	_res_line.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	for m in MILESTONES:
-		var badge := PanelContainer.new()
-		badge.custom_minimum_size = Vector2(118, 74)
-		badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		var inner := VBoxContainer.new()
-		inner.alignment = BoxContainer.ALIGNMENT_CENTER
-		inner.add_theme_constant_override("separation", -2)
-		inner.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		badge.add_child(inner)
-		inner.add_child(_plain_label(font, 26, CREAM, "%d 秒" % m[0]))
-		inner.add_child(_plain_label(font, 18, CREAM, m[1]))
-		badges.add_child(badge)
-		_res_badges.append(badge)
+		_res_line.marks.append(float(m[0]))
+	col.add_child(_res_line)
 	_res_next = _plain_label(font, 22, ITEM_COLOR)
 	col.add_child(_res_next)
 
@@ -1016,7 +1177,7 @@ func _build_result(layer: CanvasLayer, font: Font) -> void:
 	_res_button.add_theme_font_size_override("font_size", 30)
 	for style_name in ["normal", "hover", "pressed", "disabled"]:
 		var fill := PLAYER_COLORS[0].darkened(0.15) if style_name == "pressed" else PLAYER_COLORS[0]
-		_res_button.add_theme_stylebox_override(style_name, _box(fill, 20, fill, 0, 24, 8))
+		_res_button.add_theme_stylebox_override(style_name, _box(fill, 32, fill, 0, 24, 8))
 	for color_name in ["font_color", "font_hover_color", "font_pressed_color", "font_disabled_color"]:
 		_res_button.add_theme_color_override(color_name, BG_COLOR)
 	_res_button.pressed.connect(func() -> void:
@@ -1053,12 +1214,6 @@ func _plain_label(font: Font, font_size: int, color: Color, text := "") -> Label
 	return l
 
 
-func _set_badge(badge: PanelContainer, fill: Color, border: Color, text_color: Color) -> void:
-	badge.add_theme_stylebox_override("panel", _box(fill, 14, border, 2, 6, 4))
-	for l in badge.get_child(0).get_children():
-		(l as Label).add_theme_color_override("font_color", text_color)
-
-
 func _fill_result() -> void:
 	_res_death.text = _death_text
 	_res_death.add_theme_color_override("font_color", PLAYER_COLORS[_dead_index])
@@ -1070,29 +1225,17 @@ func _fill_result() -> void:
 	else:
 		_res_best.text = "第一個紀錄　第 %d 局" % _plays
 
-	# 成就看最佳秒數：撐過就算拿到。這一局才第一次撐過的塗滿黃色
-	var got := 0
-	var fresh: Array[PanelContainer] = []
+	# 成就看最佳秒數：撐過就算拿到
 	var next_text := "七個成就都拿到了"
 	for n in MILESTONES.size():
 		var need := float(MILESTONES[n][0])
-		var badge := _res_badges[n]
-		badge.scale = Vector2.ONE
-		if need <= best:
-			got += 1
-			if need > _prev_best:
-				_set_badge(badge, ITEM_COLOR, ITEM_COLOR, BG_COLOR)
-				fresh.append(badge)
-			else:
-				_set_badge(badge, ARENA_COLOR, ITEM_COLOR, ITEM_COLOR)
-		else:
-			_set_badge(badge, INNER_COLOR, INNER_COLOR, Color(CREAM, 0.4))
-			if got == n:
-				next_text = "下一個：撐過 %d 秒拿「%s」，這一局差 %.1f 秒" % [MILESTONES[n][0], MILESTONES[n][1], need - time]
-	_res_ach.text = "成就 %d／%d" % [got, MILESTONES.size()]
-	if not fresh.is_empty():
-		_res_ach.text += "　這一局新拿到 %d 個" % fresh.size()
+		if need > best:
+			next_text = "下一個：撐過 %d 秒拿「%s」，這一局差 %.1f 秒" % [MILESTONES[n][0], MILESTONES[n][1], need - time]
+			break
 	_res_next.text = next_text
+	_res_line.best = best
+	_res_line.prev_best = _prev_best
+	_res_line.shown = 0.0
 
 	# 整塊從下面滑上來，停好才能按再玩一次，免得死掉那一下手還按著就直接重開
 	_result.visible = true
@@ -1106,14 +1249,25 @@ func _fill_result() -> void:
 		.set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	tw.parallel().tween_method(func(v: float) -> void: _res_time.text = "%.1f 秒" % v,
 		0.0, time, RESULT_SLIDE_TIME + 0.25)
+	tw.parallel().tween_property(_res_line, "shown", time, RESULT_SLIDE_TIME + 0.25)
 	tw.tween_callback(func() -> void:
 		_result_ready = true
 		Ads.show_banner()
 		_res_button.disabled = false)
-	for badge in fresh:
-		tw.tween_callback(func() -> void: badge.pivot_offset = badge.size * 0.5)
-		tw.tween_property(badge, "scale", Vector2(1.25, 1.25), 0.09)
-		tw.tween_property(badge, "scale", Vector2.ONE, 0.12)
+	if _new_record:
+		# 破紀錄：秒數彈一下、周圍噴一圈黃色碎片、標籤彈出來
+		_res_tag.scale = Vector2.ZERO
+		_res_burst.t = 1.0
+		tw.tween_callback(func() -> void:
+			_res_tag.pivot_offset = _res_tag.size * 0.5
+			_res_time.pivot_offset = _res_time.size * 0.5
+			_res_burst.position = _res_time.size * 0.5
+			Input.vibrate_handheld(40))
+		tw.tween_property(_res_time, "scale", Vector2(1.12, 1.12), 0.08)
+		tw.parallel().tween_property(_res_burst, "t", 1.0, 0.7).from(0.01)
+		tw.parallel().tween_property(_res_tag, "scale", Vector2.ONE, 0.3) \
+			.set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+		tw.parallel().tween_property(_res_time, "scale", Vector2.ONE, 0.22).set_delay(0.08)
 
 
 func _make_label(font: Font, font_size: int) -> Label:
@@ -1131,9 +1285,10 @@ func _make_label(font: Font, font_size: int) -> Label:
 func _show_ready() -> void:
 	_license_button.visible = true
 	_time_label.visible = false
-	_title_label.text = "左右為難"
-	var text := "左手管藍綠，右手管橘紅\n點一下畫面就開始"
-	if not OS.has_feature("mobile"):
+	_title_label.text = "[center][color=#%s]左[/color][color=#%s]右[/color]為難[/center]" % [
+		PLAYER_COLORS[0].lightened(0.15).to_html(false), PLAYER_COLORS[1].lightened(0.1).to_html(false)]
+	var text := "兩根拇指各管一隻\n兩邊都按住就開始"
+	if not touch_ui:
 		text = "WASD 管藍綠，方向鍵管橘紅\n按空白鍵開始"
 	if best > 0.0:
 		text += "\n最佳 %.1f 秒" % best

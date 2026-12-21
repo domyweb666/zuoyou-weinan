@@ -3,7 +3,7 @@ extends CanvasLayer
 ## 授權頁：音效、音樂、字型、引擎的作者與授權。清單照 docs/素材授權清單.md，兩邊要一起改。
 ## 內容很長，第一次打開才建。
 
-const BG := Color("0f1b26")
+const BG := Color("101e34")   # 跟開局背景的上緣同色
 const CREAM := Color("f5e8d1")
 const YELLOW := Color("ffca52")
 const FONT_LICENSE_PATH := "res://assets/fonts/OFL.txt"
@@ -42,7 +42,7 @@ func build(font: Font) -> void:
 	close.add_theme_font_size_override("font_size", 28)
 	close.add_theme_color_override("font_color", CREAM)
 	var box := StyleBoxFlat.new()
-	box.bg_color = Color("20344d")
+	box.bg_color = Color("1e3456")
 	box.set_corner_radius_all(18)
 	for style_name in ["normal", "hover", "pressed"]:
 		close.add_theme_stylebox_override(style_name, box)
