@@ -15,6 +15,7 @@ FORBIDDEN = [
 REQUIRED = [
     "project.binary", "scripts/main.gdc", "data/difficulty.json", "assets/fonts/OFL.txt", "assets/icon/splash.png.import",
     "scripts/ads.gdc", "addons/admob/LICENSE", "addons/admob/gdscript/src/api/AdView.gdc",
+    "scripts/look.gdc", "scripts/look_split.gdc", "scripts/draw_layer.gdc",
 ]
 
 

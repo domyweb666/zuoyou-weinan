@@ -1,3 +1,4 @@
+class_name Game
 extends Node2D
 ## 左右為難：左手管藍色、右手管橘色，兩隻都要躲開四面八方飛來的障礙物。
 
@@ -5,10 +6,13 @@ const ARENA_R := 310.0
 const PLAYER_R := 13.0
 const HIT_SCALE := 0.8          # 判定比看到的小一點，擦邊不算
 const PLAYER_SPEED := 375.0        # 勻速：一推就是這個速度，放開就停，沒有加減速
-const STICK_R := 70.0             # 畫出來的大小
-const STICK_THROW := 24.0         # 中心點離拇指最遠這麼多，越小往回滑越快轉向
-const DEAD_ZONE := 0.2            # 拇指離中心不到這個比例不算推（約 5 像素）
-const STICK_GRAB := 2.2          # 手指落在搖桿半徑的幾倍內算按到
+# 搖桿的數字都是畫面單位。iPhone 橫拿時 1 單位約 0.09 公釐，所以 16 大概是 1.5 公釐
+const STICK_R := 110.0            # 畫出來的大小（直徑約 2 公分，跟拇指差不多寬）
+const STICK_KNOB_R := 40.0        # 拇指那顆
+const STICK_THROW := 40.0         # 中心點離拇指最遠這麼多，越小往回滑越快轉向
+const STICK_DEAD_ON := 16.0       # 拇指離中心超過這麼多才開始走。手指放上去的抖動不到這個數
+const STICK_DEAD_OFF := 10.0      # 走起來之後，拉回到這麼近才停。兩個數字不一樣，才不會在邊界上走走停停
+const STICK_GRAB := 2.0          # 手指落在搖桿半徑的幾倍內算按到
 const SAVE_PATH := "user://save.cfg"
 const TRAIL_LEN := 10            # 角色尾巴留幾格。舊手機掉格可以調小
 
@@ -107,8 +111,10 @@ class Item:
 
 class Stick:
 	var touch := -1
-	var origin := Vector2.ZERO   # 拇指的中心點。畫面上的搖桿不動，這個會跟著滑出去的拇指走
+	var origin := Vector2.ZERO   # 搖桿的中心點：手指落下的地方，拇指滑過頭會被拖著走，畫面上的搖桿跟著它畫
 	var vec := Vector2.ZERO
+	var active := false          # 有沒有在推（過了死區）
+	var shown := Vector2.ZERO    # 畫出來的位置，慢一點點跟上 origin，放開就滑回原位
 
 
 var state: int = State.READY
@@ -121,7 +127,7 @@ var items: Array[Item] = []
 var sticks: Array[Stick] = [Stick.new(), Stick.new()]
 var override_moves: Array = []   # 自動試玩用：塞兩個 Vector2 就不讀搖桿
 var diff := Difficulty.new()
-var backdrop := Backdrop.new()
+var look: Look = LookSplit.new()   # 畫面怎麼畫（樣式「一分為二」）
 var touch_ui := OS.has_feature("mobile")   # 手機才提示「按住這裡」；電腦用鍵盤
 var save_enabled := true         # 自動試玩會關掉，免得蓋掉真的紀錄
 
@@ -193,6 +199,7 @@ func _ready() -> void:
 	_build_audio()
 	diff.load_file(DIFFICULTY_PATH)
 	_load_best()
+	look.enter(self)
 	_reset_field()
 	_show_ready()
 	_play_music("soft")
@@ -204,7 +211,7 @@ func _ready() -> void:
 func _input(event: InputEvent) -> void:
 	if event is InputEventScreenTouch:
 		if event.pressed:
-			if _on_license(event.position):
+			if _on_button(event.position):
 				return
 			_touches[event.index] = true
 			# 搖桿位置固定，手指要按在搖桿附近才抓得到
@@ -215,6 +222,7 @@ func _input(event: InputEvent) -> void:
 				if s.touch == event.index:
 					s.touch = -1
 					s.vec = Vector2.ZERO
+					s.active = false
 	elif event is InputEventScreenDrag:
 		var held := false
 		for s in sticks:
@@ -231,8 +239,10 @@ func _grab_stick(index: int, at: Vector2) -> void:
 		var s: Stick = sticks[i]
 		if s.touch == -1 and at.distance_to(_stick_home(i)) <= STICK_R * STICK_GRAB:
 			s.touch = index
-			s.origin = _stick_home(i)
-			_push_stick(s, at)
+			# 手指落在哪，哪裡就是中心：放上去不會動，推出去才走
+			s.origin = at
+			s.vec = Vector2.ZERO
+			s.active = false
 
 
 ## 拇指滑過頭時中心點跟上去，往回滑才會馬上轉向，不用先滑回搖桿中間
@@ -241,6 +251,13 @@ func _push_stick(s: Stick, at: Vector2) -> void:
 	if d.length() > STICK_THROW:
 		d = d.limit_length(STICK_THROW)
 		s.origin = at - d
+	if s.active and d.length() < STICK_DEAD_OFF:
+		# 拉回來停住的那一點當新的中心，之後往哪邊推都是一樣的距離
+		s.active = false
+		s.origin = at
+		d = Vector2.ZERO
+	elif not s.active and d.length() > STICK_DEAD_ON:
+		s.active = true
 	s.vec = d / STICK_THROW
 
 
@@ -257,25 +274,36 @@ func _keyboard(i: int) -> Vector2:
 func _move(i: int) -> Vector2:
 	if override_moves.size() == 2:
 		return (override_moves[i] as Vector2).limit_length(1.0)
-	var v := sticks[i].vec
-	if v.length() < DEAD_ZONE:
+	if not sticks[i].active:
 		return _keyboard(i)
 	# 推多推少都是同一個速度，搖桿只管方向
-	return v.normalized()
+	return sticks[i].vec.normalized()
 
 
 func _stick_home(i: int) -> Vector2:
 	var size := get_viewport_rect().size
-	return Vector2(size.x * (0.12 if i == 0 else 0.88), size.y * 0.68)
+	return Vector2(size.x * (0.14 if i == 0 else 0.86), size.y * 0.68)
 
 
 func _any_input() -> bool:
 	return not _touches.is_empty() or Input.is_physical_key_pressed(KEY_SPACE)
 
 
-## 按在授權鈕上、或授權頁開著的時候，這一下不算點畫面開始
-func _on_license(at: Vector2) -> bool:
+## 按在授權鈕上、或授權頁開著的時候，這一下不算放上搖桿
+func _on_button(at: Vector2) -> bool:
 	return _license.visible or (_license_button.visible and _license_button.get_global_rect().has_point(at))
+
+
+## 背景換到第幾套。instant 給 true 就直接換，不做過場
+func _set_stage(stage: int, instant := false) -> void:
+	_stage = stage
+	look.set_stage(stage, instant)
+
+
+## 不等下一格，馬上照現在的狀態重畫（截圖測試把 _process 停掉時用）
+func refresh() -> void:
+	look.update(0.0)
+	queue_redraw()
 
 
 func _wants_start() -> bool:
@@ -291,7 +319,10 @@ func _wants_start() -> bool:
 
 func _process(dt: float) -> void:
 	_pulse += dt
-	backdrop.update(dt)
+	for i in 2:
+		var s: Stick = sticks[i]
+		var to := s.origin if s.touch != -1 else _stick_home(i)
+		s.shown = to if s.shown == Vector2.ZERO else s.shown.lerp(to, 1.0 - exp(-dt * 30.0))
 	var world_dt := dt
 	var zoom_to := 1.0
 	_music.pitch_scale = lerpf(_music.pitch_scale, 0.8 if _slow_t > 0.0 and state == State.PLAYING else 1.0, minf(1.0, dt * 6.0))
@@ -329,8 +360,9 @@ func _process(dt: float) -> void:
 	_shake = maxf(0.0, _shake - dt * (26.0 if state == State.DYING else 40.0))
 	_flash = maxf(0.0, _flash - dt * 4.0)
 	_mile_fx = maxf(0.0, _mile_fx - dt * 1.8)
-	_time_label.self_modulate = backdrop.beam.lerp(Color.WHITE, 0.45)
 	_zoom = lerpf(_zoom, zoom_to, 1.0 - exp(-dt * 7.0))
+	look.update(dt)
+	_time_label.self_modulate = look.top_color()
 	queue_redraw()
 
 
@@ -385,9 +417,8 @@ func _reset_field() -> void:
 	_milestone_i = 0
 	_next_extra = 150
 	_toast_t = 0.0
-	_stage = 0
 	_mile_fx = 0.0
-	backdrop.set_stage(0)
+	_set_stage(0, true)
 	_update_top_line()
 
 
@@ -533,9 +564,7 @@ func _check_milestone() -> void:
 func _next_stage() -> void:
 	_sfx("milestone")
 	_mile_fx = 1.0
-	backdrop.boost = 1.0
-	_stage += 1
-	backdrop.set_stage(_stage)
+	_set_stage(_stage + 1)
 	_update_top_line()
 
 
@@ -781,7 +810,7 @@ func _play_music(track: String) -> void:
 	_music.play()
 
 
-# ---------- 畫面 ----------# ---------- 畫面 ----------
+# ---------- 畫面 ----------
 
 func _update_particles(dt: float) -> void:
 	var keep: Array[Dictionary] = []
@@ -794,198 +823,9 @@ func _update_particles(dt: float) -> void:
 	_particles = keep
 
 
+## 畫面怎麼畫都在 look.gd 與 look_split.gd，這支只管遊戲本身
 func _draw() -> void:
-	var size := get_viewport_rect().size
-	backdrop.draw(self, size)
-	var center := size * 0.5 + Vector2(0, 16)
-	if _shake > 0.0:
-		center += Vector2(randf_range(-1, 1), randf_range(-1, 1)) * _shake
-	# 推近時讓被打到的那一點留在原地，不是往畫面中間拉
-	center -= _hit_pos * (_zoom - 1.0)
-	_world = Transform2D(0.0, Vector2(_zoom, _zoom), 0.0, center)
-	draw_set_transform_matrix(_world)
-
-	_draw_arena()
-
-	for it in items:
-		_draw_item(it)
-	for h in hazards:
-		_draw_hazard(h)
-	for i in 2:
-		if i != _dead_index:
-			_draw_player(i)
-	for p in _particles:
-		var ps := 7.0 * clampf(p.life * 2.0, 0.0, 1.0)
-		draw_rect(Rect2(p.pos - Vector2(ps, ps) * 0.5, Vector2(ps, ps)), p.color)
-	if _blast_t > 0.0:
-		var k := 1.0 - _blast_t / 0.5
-		draw_arc(_blast_pos, maxf(1.0, k * ARENA_R * 2.0), 0.0, TAU, 96,
-			Color(ITEM_COLOR, 1.0 - k), 6.0, true)
-
-	if state == State.DYING:
-		# 被打到的位置往外擴一圈，慢動作裡看得出是哪裡中的
-		var k := clampf((DYING_TIME - _dying_t) / DYING_TIME, 0.0, 1.0)
-		draw_arc(_hit_pos, PLAYER_R + 70.0 * sqrt(k), 0.0, TAU, 48,
-			Color(CREAM, 1.0 - k), 3.0, true)
-
-	draw_set_transform(Vector2.ZERO)
-	if _flash > 0.0:
-		draw_rect(Rect2(Vector2.ZERO, size), Color(CREAM, minf(_flash, 0.6)))
-	_draw_sticks(size)
-
-
-## 場地是一塊被光打亮的圓，裡面不畫紋路，免得尖刺看不清楚
-func _draw_arena() -> void:
-	var light := backdrop.beam.lerp(SLOW_COLOR, 0.25) if _slow_t > 0.0 else backdrop.beam
-	draw_circle(Vector2.ZERO, ARENA_R, Color(light, 0.13))
-	# 中間再亮一點，往外淡掉
-	for k in 6:
-		draw_circle(Vector2(0, -18), ARENA_R * (0.62 - k * 0.08), Color(light, 0.016))
-	# 奶油白只留給會痛的東西，場地邊線和大秒數用背景那套的光色
-	draw_arc(Vector2.ZERO, ARENA_R, 0.0, TAU, 128, Color(light, 0.4), 2.0, true)
-	if state != State.PLAYING and state != State.DYING:
-		return
-	_draw_big_time()
-	# 外圈黃弧＝離下一個成就還多久，繞滿一圈就是拿到
-	var span := _milestone_span()
-	var k := clampf((time - span.x) / (span.y - span.x), 0.0, 1.0)
-	if k > 0.002:
-		var to := -PI * 0.5 + TAU * k
-		draw_arc(Vector2.ZERO, ARENA_R, -PI * 0.5, to, 128, Color(ITEM_COLOR, 0.2), 13.0, true)
-		draw_arc(Vector2.ZERO, ARENA_R, -PI * 0.5, to, 128, ITEM_COLOR, 5.0, true)
-		draw_circle(Vector2.from_angle(to) * ARENA_R, 5.0, ITEM_COLOR.lightened(0.5))
-	# 拿到成就的那一下：整圈閃黃、往外擴一圈
-	if _mile_fx > 0.0:
-		var f := 1.0 - _mile_fx
-		draw_arc(Vector2.ZERO, ARENA_R, 0.0, TAU, 128, Color(ITEM_COLOR, _mile_fx * 0.9), 5.0 + 6.0 * _mile_fx, true)
-		draw_arc(Vector2.ZERO, ARENA_R + 90.0 * sqrt(f), 0.0, TAU, 128, Color(ITEM_COLOR, _mile_fx * 0.6), 4.0, true)
-
-
-## 場地中間的半透明大秒數。每個數字占一樣寬，跳動時才不會左右晃
-func _draw_big_time() -> void:
-	var text := "%.1f" % time
-	# 拿到成就時彈大一下
-	var px := int((240 if time < 100.0 else 190) * (1.0 + 0.16 * _mile_fx * _mile_fx))
-	var digit_w := _font.get_string_size("0", HORIZONTAL_ALIGNMENT_LEFT, -1, px).x
-	var dot_w := digit_w * 0.5
-	var x := -(digit_w * (text.length() - 1) + dot_w) * 0.5
-	var col := Color(backdrop.beam.lerp(Color.WHITE, 0.35).lerp(ITEM_COLOR, _mile_fx), 0.2 + 0.3 * _mile_fx)
-	for ch in text:
-		var cell := dot_w if ch == "." else digit_w
-		var glyph_w := _font.get_string_size(ch, HORIZONTAL_ALIGNMENT_LEFT, -1, px).x
-		draw_string(_font, Vector2(x + (cell - glyph_w) * 0.5, px * 0.36), ch, HORIZONTAL_ALIGNMENT_LEFT, -1, px, col)
-		x += cell
-
-
-func _draw_hazard(h: Hazard) -> void:
-	var dir := h.vel.normalized()
-	var n := dir.orthogonal()
-	match h.kind:
-		Kind.SPIKE:
-			var col := SPIKE_COLOR if h.owner == -1 else PLAYER_COLORS[h.owner]
-			# 後面拖殘影，飛越快拖越長，一眼看得出往哪飛
-			_tail(h.pos - dir * h.r * 1.2, dir, n, h.r, h.r * 5.0 * clampf(h.vel.length() / SPIKE_SPEED, 0.6, 1.8), col)
-			_spike(h.pos, dir, n, h.r, col)
-		Kind.DART:
-			if h.delay > 0.0:
-				# 預告是一道光，越接近射出越亮
-				var k := clampf(1.0 - h.delay / 0.8, 0.2, 1.0)
-				var to := h.pos + dir * (ARENA_R * 2.0 + 60.0)
-				draw_line(h.pos, to, Color(DART_COLOR, 0.07 * k), 14.0, true)
-				draw_line(h.pos, to, Color(DART_COLOR, 0.2 + 0.35 * k), 2.0, true)
-			else:
-				_tail(h.pos - dir * h.r * 0.6, dir, n, h.r * 0.9, h.r * 14.0, DART_COLOR)
-			_dart(h.pos, dir, n, h.r, DART_COLOR)
-		Kind.MINE:
-			draw_circle(h.pos, h.r * 2.2, Color(MINE_COLOR, 0.05))
-			draw_circle(h.pos, h.r * 1.7, Color(MINE_COLOR, 0.07))
-			var pts := PackedVector2Array()
-			for k in 16:
-				var rad := h.r * (1.35 if k % 2 == 0 else 0.85)
-				pts.append(h.pos + Vector2.from_angle(h.rot + k * TAU / 16.0) * rad)
-			draw_colored_polygon(pts, MINE_COLOR)
-			draw_circle(h.pos, h.r * 0.45, backdrop.bottom)
-
-
-## 一道往後淡出去的殘影，從 at 往後拖 length 這麼長
-func _tail(at: Vector2, dir: Vector2, n: Vector2, half_w: float, length: float, col: Color) -> void:
-	var off := Color(col, 0.0)
-	draw_polygon(
-		PackedVector2Array([at + n * half_w, at - n * half_w, at - dir * length]),
-		PackedColorArray([Color(col, 0.32), Color(col, 0.32), off]))
-
-
-func _spike(at: Vector2, dir: Vector2, n: Vector2, r: float, col: Color) -> void:
-	draw_colored_polygon(PackedVector2Array([
-		at + dir * r * 2.2,
-		at - dir * r * 1.2 + n * r,
-		at - dir * r * 1.2 - n * r,
-	]), col)
-
-
-func _dart(at: Vector2, dir: Vector2, n: Vector2, r: float, col: Color) -> void:
-	draw_colored_polygon(PackedVector2Array([
-		at + dir * r * 3.2,
-		at - dir * r * 1.6 + n * r * 0.9,
-		at - dir * r * 0.6,
-		at - dir * r * 1.6 - n * r * 0.9,
-	]), col)
-
-
-func _draw_item(it: Item) -> void:
-	var col := ITEM_COLOR if it.owner == -1 else PLAYER_COLORS[it.owner]
-	if it.life < 1.5:   # 快消失時閃爍
-		col.a = 0.35 + 0.65 * absf(sin(_pulse * 14.0))
-	var p := it.pos
-	# 出現時從小放大
-	var grow := clampf((ITEM_LIFE - it.life) / 0.15, 0.0, 1.0)
-	draw_set_transform_matrix(_world * Transform2D(0.0, Vector2(grow, grow), 0.0, p))
-	p = Vector2.ZERO
-	var breath := 0.5 + 0.5 * sin(_pulse * 3.0)
-	draw_circle(p, ITEM_R * (1.9 + 0.3 * breath), Color(col, (0.05 + 0.05 * breath) * col.a))
-	draw_circle(p, ITEM_R, Color(col, 0.2 * col.a))
-	draw_arc(p, ITEM_R + 2.0 * sin(_pulse * 5.0), 0.0, TAU, 40, col, 3.0, true)
-	match it.kind:
-		ItemKind.SHIELD:
-			draw_colored_polygon(PackedVector2Array([
-				p + Vector2(0, -9), p + Vector2(8, -6), p + Vector2(8, 1),
-				p + Vector2(0, 10), p + Vector2(-8, 1), p + Vector2(-8, -6),
-			]), col)
-		ItemKind.SLOW:
-			draw_arc(p, 9.0, 0.0, TAU, 24, col, 2.5, true)
-			draw_line(p, p + Vector2(0, -7), col, 2.5, true)
-			draw_line(p, p + Vector2(5, 0), col, 2.5, true)
-		ItemKind.CLEAR:
-			for k in 8:
-				var ray := Vector2.from_angle(k * TAU / 8.0)
-				draw_line(p + ray * 4.0, p + ray * 11.0, col, 2.5, true)
-	draw_set_transform_matrix(_world)
-
-
-func _draw_player(i: int) -> void:
-	var p := ppos[i]
-	var col := PLAYER_COLORS[i]
-	if _grace[i] > 0.0 and sin(_pulse * 40.0) > 0.0:
-		col.a = 0.35
-	# 尾巴：走過的位置越舊越小越淡
-	var count := _trail[i].size()
-	for k in count:
-		var f := float(k + 1) / float(count + 1)
-		draw_circle(_trail[i][k], PLAYER_R * (0.35 + 0.6 * f), Color(col, 0.22 * f * col.a))
-	# 沒有外框，自己發光
-	draw_circle(p, PLAYER_R * 3.0, Color(col, 0.05 * col.a))
-	draw_circle(p, PLAYER_R * 2.2, Color(col, 0.09 * col.a))
-	draw_circle(p, PLAYER_R * 1.6, Color(col, 0.14 * col.a))
-	draw_circle(p, PLAYER_R, col)
-	var look := _look_dir(i) * 3.5
-	for sx in [-1.0, 1.0]:
-		draw_circle(p + look + Vector2(sx * 4.5, -2.0), 2.6, BG_COLOR)
-	if _shield[i]:
-		draw_arc(p, PLAYER_R + 7.0, 0.0, TAU, 40, SHIELD_COLOR, 3.0, true)
-	if _slow_t > 0.0:
-		# 慢動作還剩多久，畫在角色身上
-		draw_arc(p, PLAYER_R + 13.0, -PI * 0.5, -PI * 0.5 + TAU * _slow_t / SLOW_TIME,
-			32, SLOW_COLOR, 3.0, true)
+	look.draw()
 
 
 ## 眼睛看最近一個會傷到自己的東西；附近沒有就看前進的方向
@@ -1000,31 +840,6 @@ func _look_dir(i: int) -> Vector2:
 			best_d = d
 			dir = (h.pos - ppos[i]) / maxf(d, 0.01)
 	return dir.limit_length(1.0)
-
-
-func _draw_sticks(size: Vector2) -> void:
-	for i in 2:
-		var s := sticks[i]
-		var col := PLAYER_COLORS[i]
-		var home := _stick_home(i)
-		if s.touch != -1:
-			# 底盤很淡，拇指那顆是實心的；有在推的時候外圈亮起來
-			var pushing := s.vec.length() >= DEAD_ZONE
-			draw_circle(home, STICK_R, Color(col, 0.1))
-			draw_arc(home, STICK_R, 0.0, TAU, 48, Color(col, 0.75 if pushing else 0.35), 2.5, true)
-			var knob := home + s.vec.limit_length(1.0) * (STICK_R - 26.0)
-			draw_circle(knob, 34.0, Color(col, 0.18))
-			draw_circle(knob, 26.0, Color(col, 0.9))
-		else:
-			# 手沒放上去時閃一閃，告訴你拇指放哪
-			var a := 0.3 + 0.15 * sin(_pulse * 4.0)
-			draw_circle(home, STICK_R, Color(col, 0.06))
-			draw_arc(home, STICK_R, 0.0, TAU, 48, Color(col, a), 2.5, true)
-			draw_circle(home, 26.0, Color(col, a * 0.6))
-			if touch_ui and state == State.READY:
-				var hint := "按住這裡"
-				var w := _font.get_string_size(hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 22).x
-				draw_string(_font, home + Vector2(-w * 0.5, STICK_R + 34.0), hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color(col, 0.55 + a))
 
 
 # ---------- 文字 ----------
@@ -1092,16 +907,20 @@ func _build_license(layer: CanvasLayer, font: Font) -> void:
 	for color_name in ["font_color", "font_hover_color", "font_pressed_color"]:
 		_license_button.add_theme_color_override(color_name, Color(CREAM, 0.6))
 	# 放在右邊搖桿正下方，閃開瀏海、圓角和中間那條橫線
-	_license_button.anchor_left = 0.88
-	_license_button.anchor_right = 0.88
-	_license_button.anchor_top = 1.0
-	_license_button.anchor_bottom = 1.0
-	_license_button.offset_left = -60.0
-	_license_button.offset_right = 60.0
-	_license_button.offset_top = -96.0
-	_license_button.offset_bottom = -20.0
+	_under_stick(_license_button, 0.86, 60.0)
 	_license_button.pressed.connect(_license.open)
 	layer.add_child(_license_button)
+
+
+func _under_stick(b: Button, x: float, half_w: float) -> void:
+	b.anchor_left = x
+	b.anchor_right = x
+	b.anchor_top = 1.0
+	b.anchor_bottom = 1.0
+	b.offset_left = -half_w
+	b.offset_right = half_w
+	b.offset_top = -96.0
+	b.offset_bottom = -20.0
 
 
 # ---------- 結算頁 ----------

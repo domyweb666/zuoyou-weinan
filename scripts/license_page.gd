@@ -3,7 +3,7 @@ extends CanvasLayer
 ## 授權頁：音效、音樂、字型、引擎的作者與授權。清單照 docs/素材授權清單.md，兩邊要一起改。
 ## 內容很長，第一次打開才建。
 
-const BG := Color("101e34")   # 跟開局背景的上緣同色
+const BG := Color("0b2531")   # 跟開局背景左半邊同色（look_split.gd 的第一套）
 const CREAM := Color("f5e8d1")
 const YELLOW := Color("ffca52")
 const FONT_LICENSE_PATH := "res://assets/fonts/OFL.txt"
