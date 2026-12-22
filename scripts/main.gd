@@ -5,21 +5,17 @@ extends Node2D
 const ARENA_R := 310.0
 const PLAYER_R := 13.0
 const HIT_SCALE := 0.8          # 判定比看到的小一點，擦邊不算
-# 移動手感，點畫面下方中間的鈕輪著換（電腦上玩到一半也能按 Tab），等多米選定再把其他的刪掉。推多推少都是同一個速度，搖桿只管方向
-# ramp：站著到全速幾秒（0 是瞬間）；煞車和反向的加減速是起步的 TURN_BOOST 倍
-# throw／on／off：搖桿中心離拇指最遠多少、推過多少才走、拉回多近才停
-# recenter：停住的那一點當新的中心；wide：玩的時候左右半邊螢幕都能按，不用按在搖桿附近
-const FEELS: Array[Dictionary] = [
-	{"name": "A 之前的", "speed": 375.0, "ramp": 0.0, "throw": 40.0, "on": 16.0, "off": 10.0, "recenter": true, "wide": false},
-	{"name": "B 新的", "speed": 375.0, "ramp": 0.075, "throw": 61.0, "on": 11.0, "off": 11.0, "recenter": false, "wide": true},
-	{"name": "C 新的，慢一點", "speed": 320.0, "ramp": 0.075, "throw": 61.0, "on": 11.0, "off": 11.0, "recenter": false, "wide": true},
-]
-const TURN_BOOST := 2.0
-# 搖桿的數字都是畫面單位。iPhone 橫拿時 1 單位約 0.09 公釐，所以 16 大概是 1.5 公釐
+# 移動：推多推少都是同一個速度，搖桿只管方向；起步、停下、反向都有很短的加減速，角色才有重量
+const PLAYER_SPEED := 375.0
+const PLAYER_RAMP := 0.075        # 站著到全速幾秒
+const TURN_BOOST := 2.0           # 煞車和反向的加減速是起步的幾倍，閃人才跟手
+# 搖桿的數字都是畫面單位。iPhone 橫拿時 1 單位約 0.09 公釐，所以 11 大概是 1 公釐
 const STICK_R := 110.0            # 畫出來的大小（直徑約 2 公分，跟拇指差不多寬）
 const STICK_KNOB_R := 40.0        # 拇指那顆
+const STICK_THROW := 61.0         # 中心點離拇指最遠這麼多，越小往回滑越快轉向，越大方向越穩
+const STICK_DEAD := 11.0          # 拇指離中心超過這麼多才走，手指放上去的抖動不到這個數
 const STICK_GRAB := 2.0          # 手指落在搖桿半徑的幾倍內算按到
-const STICK_WIDE_TOP := 0.3       # 左右半邊都能按的時候，畫面最上面這一段不算
+const STICK_WIDE_TOP := 0.3       # 玩的時候左右半邊螢幕都能按，只有最上面這一段不算
 const SAVE_PATH := "user://save.cfg"
 const TRAIL_LEN := 10            # 角色尾巴留幾格。舊手機掉格可以調小
 
@@ -135,7 +131,6 @@ class Stick:
 
 
 var state: int = State.READY
-var feel := 1                    # 現在用 FEELS 的哪一種
 var time := 0.0
 var progress := Progress.new()   # 最佳紀錄、累計數字、拿到的成就
 var run := {}                    # 剛結束的那一局，結算頁照這個畫（_finish_run 整理的）
@@ -200,7 +195,6 @@ var _sfx_next := 0
 var _license: LicensePage
 var _license_button: Button
 var _time_label: Label
-var _feel_button: Button         # 比較手感用，選定之後拿掉
 var _toast_label: Label
 var _title_label: RichTextLabel
 var _sub_label: Label
@@ -228,10 +222,6 @@ func _ready() -> void:
 # ---------- 輸入 ----------
 
 func _input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_TAB:
-		set_feel((feel + 1) % FEELS.size())
-		get_viewport().set_input_as_handled()   # 不然 Tab 會去切按鈕的焦點
-		return
 	if event is InputEventScreenTouch:
 		if event.pressed:
 			if _on_button(event.position):
@@ -259,18 +249,11 @@ func _input(event: InputEvent) -> void:
 			_grab_stick(event.index, event.position)
 
 
-func set_feel(id: int) -> void:
-	feel = id
-	_feel_button.text = "動法：%s　點這裡換" % FEELS[feel].name
-	if state == State.PLAYING:
-		_toast(FEELS[feel].name, TOAST_COLOR)
-
-
 ## 這一點算不算按到第 i 支搖桿
 func _in_stick_zone(i: int, at: Vector2) -> bool:
 	if at.distance_to(_stick_home(i)) <= STICK_R * STICK_GRAB:
 		return true
-	if not FEELS[feel].wide or state != State.PLAYING:
+	if state != State.PLAYING:
 		return false
 	var size := get_viewport_rect().size
 	return at.y >= size.y * STICK_WIDE_TOP and (at.x < size.x * 0.5) == (i == 0)
@@ -289,20 +272,12 @@ func _grab_stick(index: int, at: Vector2) -> void:
 
 ## 拇指滑過頭時中心點跟上去，往回滑才會馬上轉向，不用先滑回搖桿中間
 func _push_stick(s: Stick, at: Vector2) -> void:
-	var f := FEELS[feel]
 	var d := at - s.origin
-	if d.length() > f.throw:
-		d = d.limit_length(f.throw)
+	if d.length() > STICK_THROW:
+		d = d.limit_length(STICK_THROW)
 		s.origin = at - d
-	if s.active and d.length() < f.off:
-		s.active = false
-		if f.recenter:
-			# 拉回來停住的那一點當新的中心，之後往哪邊推都是一樣的距離
-			s.origin = at
-			d = Vector2.ZERO
-	elif not s.active and d.length() > f.on:
-		s.active = true
-	s.vec = d / f.throw
+	s.active = d.length() > STICK_DEAD
+	s.vec = d / STICK_THROW
 
 
 func _keyboard(i: int) -> Vector2:
@@ -337,7 +312,7 @@ func _any_input() -> bool:
 func _on_button(at: Vector2) -> bool:
 	if _license.visible or _badges.visible:
 		return true
-	for b: Button in [_license_button, _badge_button, _feel_button, _res_page.badges]:
+	for b: Button in [_license_button, _badge_button, _res_page.badges]:
 		if b.is_visible_in_tree() and b.get_global_rect().has_point(at):
 			return true
 	return false
@@ -419,7 +394,7 @@ func _idle_orbit() -> void:
 	for i in 2:
 		var a := _pulse * 0.9 + i * 2.1
 		var to := Vector2((-110.0 if i == 0 else 110.0) + cos(a) * 24.0, sin(a * 1.3) * 16.0)
-		pvel[i] = (to - ppos[i]).limit_length(1.0) * FEELS[feel].speed
+		pvel[i] = (to - ppos[i]).limit_length(1.0) * PLAYER_SPEED
 		ppos[i] = to
 		_trail[i].append(to)
 		if _trail[i].size() > TRAIL_LEN:
@@ -430,7 +405,6 @@ func _idle_orbit() -> void:
 func start_game(run_seed := -1) -> void:
 	_license_button.visible = false
 	_badge_button.visible = false
-	_feel_button.visible = false
 	if run_seed < 0:
 		_rng.randomize()
 	else:
@@ -479,11 +453,8 @@ func _reset_field() -> void:
 
 ## 很短的加減速，讓角色有一點重量；煞車和反向比起步快，閃得掉（做法跟跳斬大戰一樣）
 func _next_velocity(from: Vector2, move: Vector2, dt: float) -> Vector2:
-	var f := FEELS[feel]
-	var to: Vector2 = move * f.speed
-	if f.ramp <= 0.0:
-		return to
-	var accel: float = f.speed / f.ramp
+	var to := move * PLAYER_SPEED
+	var accel := PLAYER_SPEED / PLAYER_RAMP
 	if from != Vector2.ZERO and from.dot(to) <= 0.0:
 		accel *= TURN_BOOST
 	return from.move_toward(to, accel * dt)
@@ -944,7 +915,7 @@ func _draw() -> void:
 ## 眼睛看最近一個會傷到自己的東西；附近沒有就看前進的方向
 func _look_dir(i: int) -> Vector2:
 	var best_d := 220.0
-	var dir: Vector2 = pvel[i] / FEELS[feel].speed
+	var dir := pvel[i] / PLAYER_SPEED
 	for h in hazards:
 		if h.delay > 0.0 or (h.owner != -1 and h.owner != i):
 			continue
@@ -1003,10 +974,6 @@ func _build_ui() -> void:
 	_sub_label = _make_label(font, 28)
 	box.add_child(_sub_label)
 	_build_result(layer, font)
-	_feel_button = _corner_button(layer, font, "", 0.5, ITEM_COLOR)
-	_under_stick(_feel_button, 0.5, 190.0)
-	_feel_button.pressed.connect(func() -> void: set_feel((feel + 1) % FEELS.size()))
-	set_feel(feel)
 	_build_license(layer, font)
 	_build_badges(layer, font)
 
@@ -1143,7 +1110,6 @@ func _show_over() -> void:
 	_time_label.visible = false
 	_title_label.text = ""
 	_sub_label.text = ""
-	_feel_button.visible = true
 	_fill_result()
 
 
