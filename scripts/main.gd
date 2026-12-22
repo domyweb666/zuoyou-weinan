@@ -71,8 +71,16 @@ const DYING_ZOOM := 0.32
 const DEATH_VIBRATE_MS := 350
 const SHIELD_SLOW_TIME := 0.3    # 護盾被打破也慢一下，比死掉短
 const SHIELD_SLOW_FACTOR := 0.2
-const RESULT_SLIDE_TIME := 0.45
-const RESULT_DOWN := 50.0        # 結算頁往下移，上面留給橫幅廣告
+
+# 分數：撐著就有分，冒險再加分。每一項都換算得回「等於多撐幾秒」，結算頁會一列一列算給玩家看
+const SCORE_PER_SECOND := 10     # 撐 1 秒（每 0.1 秒 1 分）
+const SCORE_ITEM := 30           # 撿到一個道具。道具故意放得遠，要跑過去
+const SCORE_BLOCK := 50          # 護盾擋下一次
+const SCORE_GRAZE := 10          # 擦邊閃過：障礙物擦過身邊沒打到
+const GRAZE_MARGIN := 18.0       # 離被打到只差這麼多以內算擦邊（畫面單位；兩個圖案之間大約還有一個尖刺的寬度）
+const FLOAT_TIME := 0.8          # 加分的小字飄多久
+# 結算頁的音效：一列分數、破紀錄、一張成就。後面是音量（dB）
+const RESULT_SOUNDS := {"tick": ["item_appear", -12.0], "record": ["record", 0.0], "card": ["milestone", -3.0]}
 
 # 音樂：soft 給開始與結束畫面，game 給遊戲中
 # 後面的數字是量到的響度（LUFS），用來把兩首音量拉齊
@@ -100,6 +108,8 @@ class Hazard:
 	var rot := 0.0
 	var spin := 0.0
 	var dead := false
+	var near := 0      # 哪一隻擦到過（第 0 位元藍綠、第 1 位元橘紅）
+	var grazed := 0    # 哪一隻已經算過擦邊，一個障礙物一隻只算一次
 
 
 class Item:
@@ -119,7 +129,9 @@ class Stick:
 
 var state: int = State.READY
 var time := 0.0
-var best := 0.0
+var progress := Progress.new()   # 最佳紀錄、累計數字、拿到的成就
+var run := {}                    # 剛結束的那一局，結算頁照這個畫（_finish_run 整理的）
+var save_path := SAVE_PATH       # 自動測試會換成別的檔
 var ppos: Array[Vector2] = [Vector2.ZERO, Vector2.ZERO]
 var pvel: Array[Vector2] = [Vector2.ZERO, Vector2.ZERO]
 var hazards: Array[Hazard] = []
@@ -148,7 +160,12 @@ var _death_text := ""
 var _dying_t := 0.0
 var _shake := 0.0
 var _armed := true
-var _new_record := false
+var _run_items := 0              # 這一局撿了幾個道具
+var _run_blocks := 0             # 護盾擋下幾次
+var _run_grazes := 0             # 擦邊閃過幾次
+var _run_cleared := 0            # 清場一次最多清掉幾個
+var _run_both := false           # 兩隻同時有過護盾
+var _floaters: Array[Dictionary] = []   # 加分的小字
 var _particles: Array[Dictionary] = []
 var _pulse := 0.0
 var _milestone_i := 0
@@ -163,8 +180,6 @@ var _hit_pos := Vector2.ZERO
 var _hit_slow_t := 0.0
 var _flash := 0.0
 var _zoom := 1.0
-var _prev_best := 0.0
-var _plays := 0
 var _result_ready := false
 var _touches := {}               # 現在按在螢幕上的手指
 
@@ -180,16 +195,11 @@ var _time_label: Label
 var _toast_label: Label
 var _title_label: RichTextLabel
 var _sub_label: Label
+var _badges: AchievementPage
+var _badge_button: Button
 var _result: Control
 var _res_dim: ColorRect
-var _res_slide: CenterContainer
-var _res_death: Label
-var _res_time: Label
-var _res_tag: PanelContainer
-var _res_burst: Burst
-var _res_best: Label
-var _res_line: ResultTimeline
-var _res_next: Label
+var _res_page: ResultPage
 var _res_button: Button
 
 
@@ -214,6 +224,8 @@ func _input(event: InputEvent) -> void:
 			if _on_button(event.position):
 				return
 			_touches[event.index] = true
+			if state == State.OVER:
+				_res_page.skip()   # 結算頁的動畫還在跑就點一下：直接跳到最後
 			# 搖桿位置固定，手指要按在搖桿附近才抓得到
 			_grab_stick(event.index, event.position)
 		else:
@@ -291,7 +303,12 @@ func _any_input() -> bool:
 
 ## 按在授權鈕上、或授權頁開著的時候，這一下不算放上搖桿
 func _on_button(at: Vector2) -> bool:
-	return _license.visible or (_license_button.visible and _license_button.get_global_rect().has_point(at))
+	if _license.visible or _badges.visible:
+		return true
+	for b: Button in [_license_button, _badge_button, _res_page.badges]:
+		if b.is_visible_in_tree() and b.get_global_rect().has_point(at):
+			return true
+	return false
 
 
 ## 背景換到第幾套。instant 給 true 就直接換，不做過場
@@ -307,7 +324,7 @@ func refresh() -> void:
 
 
 func _wants_start() -> bool:
-	if _license.visible:
+	if _license.visible or _badges.visible:
 		return false
 	if Input.is_physical_key_pressed(KEY_SPACE):
 		return true
@@ -352,10 +369,9 @@ func _process(dt: float) -> void:
 				state = State.OVER
 				_show_over()
 				_play_music("soft")
-				if _new_record:
-					_sfx("record")
 	_update_toast(dt)
 	_update_particles(world_dt * 3.0 if state == State.DYING else dt)
+	_update_floaters(dt)
 	_blast_t = maxf(0.0, _blast_t - dt)
 	_shake = maxf(0.0, _shake - dt * (26.0 if state == State.DYING else 40.0))
 	_flash = maxf(0.0, _flash - dt * 4.0)
@@ -381,6 +397,7 @@ func _idle_orbit() -> void:
 ## run_seed 給數字就會每次生成一樣的局（跑存活表用），不給就隨機
 func start_game(run_seed := -1) -> void:
 	_license_button.visible = false
+	_badge_button.visible = false
 	if run_seed < 0:
 		_rng.randomize()
 	else:
@@ -413,7 +430,12 @@ func _reset_field() -> void:
 	_shield = [false, false]
 	_grace = [0.0, 0.0]
 	_dead_index = -1
-	_new_record = false
+	_run_items = 0
+	_run_blocks = 0
+	_run_grazes = 0
+	_run_cleared = 0
+	_run_both = false
+	_floaters.clear()
 	_milestone_i = 0
 	_next_extra = 150
 	_toast_t = 0.0
@@ -473,8 +495,11 @@ func _step(dt: float) -> void:
 		for i in 2:
 			if h.owner != -1 and h.owner != i:
 				continue
-			if h.pos.distance_to(ppos[i]) < h.r + PLAYER_R * HIT_SCALE:
+			var d := h.pos.distance_to(ppos[i])
+			var reach := h.r + PLAYER_R * HIT_SCALE
+			if d < reach:
 				if _grace[i] > 0.0:
+					h.grazed |= 1 << i   # 護盾剛破的保護時間裡穿過去，不算擦邊
 					continue
 				if _shield[i]:
 					_break_shield(i)
@@ -482,6 +507,13 @@ func _step(dt: float) -> void:
 					break
 				_kill(i, ppos[i], "%s先被打到" % PLAYER_NAMES[i])
 				return
+			# 擦邊閃過：靠到只差一點、又離開了，才算一次
+			if d < reach + GRAZE_MARGIN:
+				h.near |= 1 << i
+			elif h.near & (1 << i) and not h.grazed & (1 << i):
+				h.grazed |= 1 << i
+				_run_grazes += 1
+				_gain(ppos[i], SCORE_GRAZE)
 
 
 func _move_hazards(dt: float) -> void:
@@ -505,6 +537,8 @@ func _move_hazards(dt: float) -> void:
 func _break_shield(i: int) -> void:
 	_shield[i] = false
 	_grace[i] = SHIELD_GRACE
+	_run_blocks += 1
+	_gain(ppos[i], SCORE_BLOCK)
 	_shake = 10.0
 	_hit_slow_t = SHIELD_SLOW_TIME
 	_flash = 0.25
@@ -523,17 +557,47 @@ func _kill(i: int, at: Vector2, text: String) -> void:
 	_shake = 26.0
 	_flash = 0.7
 	_armed = false
-	_prev_best = best
-	_plays += 1
 	Input.vibrate_handheld(DEATH_VIBRATE_MS, 1.0)
 	_sfx("death")
 	_music.stop()
 	_music_name = ""
 	_burst(at, PLAYER_COLORS[i], 26, 420.0)
-	if time > best:
-		best = time
-		_new_record = true
+	_finish_run()
 	_save_best()
+
+
+## 這一局的分數，四項：秒數、道具、護盾擋下、擦邊。秒數只算到 0.1 秒，跟畫面上看到的一樣
+func run_parts() -> Array[int]:
+	@warning_ignore("integer_division")
+	var from_time: int = floori(time * 10.0 + 0.0001) * SCORE_PER_SECOND / 10
+	return [from_time, _run_items * SCORE_ITEM, _run_blocks * SCORE_BLOCK, _run_grazes * SCORE_GRAZE]
+
+
+## 一局結束：算分、加進累計、看拿到哪些成就，整理成 run 給結算頁
+func _finish_run() -> void:
+	var parts := run_parts()
+	var score: int = parts[0] + parts[1] + parts[2] + parts[3]
+	run = {
+		"seconds": floori(time * 10.0 + 0.0001) / 10.0, "items": _run_items, "blocks": _run_blocks,
+		"grazes": _run_grazes, "cleared": _run_cleared, "both": _run_both, "dead": _dead_index,
+		"parts": parts, "score": score, "old_best": progress.best_score, "record": score > progress.best_score,
+	}
+	progress.add_run(run)
+	run.got = Achievements.check(progress, run)
+
+
+## 加分的那一下：在旁邊飄一個黃色小字（黃色＝好東西）
+func _gain(at: Vector2, points: int) -> void:
+	_floaters.append({"pos": at, "text": "+%d" % points, "life": FLOAT_TIME})
+
+
+func _update_floaters(dt: float) -> void:
+	var keep: Array[Dictionary] = []
+	for f in _floaters:
+		f.life -= dt
+		if f.life > 0.0:
+			keep.append(f)
+	_floaters = keep
 
 
 func _burst(at: Vector2, color: Color, count: int, speed: float) -> void:
@@ -578,8 +642,8 @@ func _milestone_span() -> Vector2:
 
 func _update_top_line() -> void:
 	var text := ""
-	if best > 0.0:
-		text = "最佳 %.1f　　" % best
+	if progress.best_score > 0:
+		text = "最佳 %d 分　　" % progress.best_score
 	if _milestone_i < MILESTONES.size():
 		var m: Array = MILESTONES[_milestone_i]
 		text += "下一個　%d 秒 %s" % [m[0], m[1]]
@@ -752,9 +816,12 @@ func _update_items(dt: float) -> void:
 
 func _pick(it: Item, i: int) -> void:
 	Input.vibrate_handheld(30)
+	_run_items += 1
+	_gain(it.pos, SCORE_ITEM)
 	match it.kind:
 		ItemKind.SHIELD:
 			_shield[i] = true
+			_run_both = _run_both or (_shield[0] and _shield[1])
 			_sfx("shield_get")
 			_burst(it.pos, PLAYER_COLORS[i], 8, 160.0)
 		ItemKind.SLOW:
@@ -764,6 +831,7 @@ func _pick(it: Item, i: int) -> void:
 		ItemKind.CLEAR:
 			for h in hazards:
 				_burst(h.pos, SPIKE_COLOR, 3, 140.0)
+			_run_cleared = maxi(_run_cleared, hazards.size())
 			hazards.clear()
 			_blast_t = 0.5
 			_sfx("clear")
@@ -891,25 +959,52 @@ func _build_ui() -> void:
 	box.add_child(_sub_label)
 	_build_result(layer, font)
 	_build_license(layer, font)
+	_build_badges(layer, font)
 
 
 func _build_license(layer: CanvasLayer, font: Font) -> void:
 	_license = LicensePage.new()
 	_license.build(font)
 	add_child(_license)
-	_license_button = Button.new()
-	_license_button.text = "授權"
-	_license_button.focus_mode = Control.FOCUS_NONE
-	_license_button.add_theme_font_override("font", font)
-	_license_button.add_theme_font_size_override("font_size", 22)
-	for style_name in ["normal", "hover", "pressed"]:
-		_license_button.add_theme_stylebox_override(style_name, StyleBoxEmpty.new())
-	for color_name in ["font_color", "font_hover_color", "font_pressed_color"]:
-		_license_button.add_theme_color_override(color_name, Color(CREAM, 0.6))
 	# 放在右邊搖桿正下方，閃開瀏海、圓角和中間那條橫線
-	_under_stick(_license_button, 0.86, 60.0)
+	_license_button = _corner_button(layer, font, "授權", 0.86, Color(CREAM, 0.6))
 	_license_button.pressed.connect(_license.open)
-	layer.add_child(_license_button)
+
+
+## 成就頁，還有開始畫面左邊搖桿正下方的成就鈕（結算頁自己另外有一顆）
+func _build_badges(layer: CanvasLayer, font: Font) -> void:
+	_badges = AchievementPage.new()
+	_badges.build(font)
+	add_child(_badges)
+	_badge_button = _corner_button(layer, font, "成就", 0.14, ITEM_COLOR)
+	_badge_button.pressed.connect(_open_badges)
+	_badges.visibility_changed.connect(func() -> void:
+		# 成就頁蓋住整個畫面，橫幅廣告先收起來，關掉再放回去
+		if _badges.visible:
+			Ads.hide_banner()
+		elif state == State.OVER and _result_ready:
+			Ads.show_banner())
+
+
+func _open_badges() -> void:
+	if state == State.READY or (state == State.OVER and _result_ready):
+		_badges.open(progress, run.get("got", []) if state == State.OVER else [])
+
+
+## 開始畫面搖桿正下方的小字鈕
+func _corner_button(layer: CanvasLayer, font: Font, text: String, x: float, color: Color) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.focus_mode = Control.FOCUS_NONE
+	b.add_theme_font_override("font", font)
+	b.add_theme_font_size_override("font_size", 22)
+	for style_name in ["normal", "hover", "pressed"]:
+		b.add_theme_stylebox_override(style_name, StyleBoxEmpty.new())
+	for color_name in ["font_color", "font_hover_color", "font_pressed_color"]:
+		b.add_theme_color_override(color_name, color)
+	_under_stick(b, x, 60.0)
+	layer.add_child(b)
+	return b
 
 
 func _under_stick(b: Button, x: float, half_w: float) -> void:
@@ -933,160 +1028,40 @@ func _build_result(layer: CanvasLayer, font: Font) -> void:
 	layer.add_child(_result)
 
 	_res_dim = ColorRect.new()
-	_res_dim.color = Color(Color("0a0812"), 0.78)
+	_res_dim.color = Color(Color("0a0812"), 0.86)
 	_res_dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_res_dim.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_result.add_child(_res_dim)
 
-	_res_slide = CenterContainer.new()
-	_res_slide.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_res_slide.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_result.add_child(_res_slide)
-
-	var panel := PanelContainer.new()
-	# 沒有卡片框，字直接放在壓暗的場景上
-	panel.add_theme_stylebox_override("panel", _box(Color(0, 0, 0, 0), 0, Color(0, 0, 0, 0), 0, 40, 6))
-	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_res_slide.add_child(panel)
-	var col := VBoxContainer.new()
-	col.add_theme_constant_override("separation", 10)
-	col.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	panel.add_child(col)
-
-	_res_death = _plain_label(font, 26, CREAM)
-	col.add_child(_res_death)
-
-	var time_row := HBoxContainer.new()
-	time_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	time_row.add_theme_constant_override("separation", 20)
-	time_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	col.add_child(time_row)
-	_res_time = _plain_label(font, 124, CREAM)
-	_res_burst = Burst.new()
-	_res_burst.show_behind_parent = true
-	_res_time.add_child(_res_burst)
-	_res_time.add_theme_constant_override("line_spacing", -20)
-	time_row.add_child(_res_time)
-	_res_tag = PanelContainer.new()
-	_res_tag.add_theme_stylebox_override("panel", _box(ITEM_COLOR, 14, ITEM_COLOR, 0, 16, 4))
-	_res_tag.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	_res_tag.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_res_tag.add_child(_plain_label(font, 26, BG_COLOR, "新紀錄"))
-	time_row.add_child(_res_tag)
-
-	_res_best = _plain_label(font, 24, CREAM)
-	col.add_child(_res_best)
-
-	# 成就：一條時間線，七個點，這一局走到哪一目了然
-	_res_line = ResultTimeline.new()
-	_res_line.font = font
-	_res_line.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	for m in MILESTONES:
-		_res_line.marks.append(float(m[0]))
-	col.add_child(_res_line)
-	_res_next = _plain_label(font, 22, ITEM_COLOR)
-	col.add_child(_res_next)
-
-	_res_button = Button.new()
-	_res_button.text = "再玩一次"
-	_res_button.focus_mode = Control.FOCUS_NONE
-	_res_button.custom_minimum_size = Vector2(340, 64)
-	_res_button.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	_res_button.add_theme_font_override("font", font)
-	_res_button.add_theme_font_size_override("font_size", 30)
-	for style_name in ["normal", "hover", "pressed", "disabled"]:
-		var fill := PLAYER_COLORS[0].darkened(0.15) if style_name == "pressed" else PLAYER_COLORS[0]
-		_res_button.add_theme_stylebox_override(style_name, _box(fill, 32, fill, 0, 24, 8))
-	for color_name in ["font_color", "font_hover_color", "font_pressed_color", "font_disabled_color"]:
-		_res_button.add_theme_color_override(color_name, BG_COLOR)
+	# 畫面怎麼排、動畫怎麼跑都在 result_page.gd，這裡只接按鈕、聲音和橫幅廣告
+	_res_page = ResultPage.new()
+	_res_page.build(font)
+	_result.add_child(_res_page)
+	_res_button = _res_page.retry
 	_res_button.pressed.connect(func() -> void:
 		if state == State.OVER and _result_ready:
 			start_game())
-	col.add_child(_res_button)
-	var touch := OS.has_feature("mobile")
-	col.add_child(_plain_label(font, 20, Color(CREAM, 0.7),
-		"或是兩根拇指放上去" if touch else "或是按空白鍵"))
-
-
-func _box(fill: Color, radius: int, border: Color, border_w: int, pad_x: int, pad_y: int) -> StyleBoxFlat:
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = fill
-	sb.border_color = border
-	sb.set_border_width_all(border_w)
-	sb.set_corner_radius_all(radius)
-	sb.content_margin_left = pad_x
-	sb.content_margin_right = pad_x
-	sb.content_margin_top = pad_y
-	sb.content_margin_bottom = pad_y
-	sb.anti_aliasing = true
-	return sb
-
-
-func _plain_label(font: Font, font_size: int, color: Color, text := "") -> Label:
-	var l := Label.new()
-	l.text = text
-	l.add_theme_font_override("font", font)
-	l.add_theme_font_size_override("font_size", font_size)
-	l.add_theme_color_override("font_color", color)
-	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	return l
+	_res_page.badges.pressed.connect(_open_badges)
+	_res_page.cue.connect(func(sound: String) -> void:
+		_sfx(RESULT_SOUNDS[sound][0], RESULT_SOUNDS[sound][1])
+		if sound != "tick":
+			Input.vibrate_handheld(40))
+	# 停好才能按再玩一次，免得死掉那一下手還按著就直接重開
+	_res_page.arrived.connect(func() -> void:
+		_result_ready = true
+		_res_button.disabled = false
+		if not _badges.visible:
+			Ads.show_banner())
 
 
 func _fill_result() -> void:
-	_res_death.text = _death_text
-	_res_death.add_theme_color_override("font_color", PLAYER_COLORS[_dead_index])
-	_res_tag.visible = _new_record
-	if not _new_record:
-		_res_best.text = "最佳 %.1f 秒　第 %d 局" % [best, _plays]
-	elif _prev_best > 0.0:
-		_res_best.text = "比之前的 %.1f 秒多撐了 %.1f 秒　第 %d 局" % [_prev_best, time - _prev_best, _plays]
-	else:
-		_res_best.text = "第一個紀錄　第 %d 局" % _plays
-
-	# 成就看最佳秒數：撐過就算拿到
-	var next_text := "七個成就都拿到了"
-	for n in MILESTONES.size():
-		var need := float(MILESTONES[n][0])
-		if need > best:
-			next_text = "下一個：撐過 %d 秒拿「%s」，這一局差 %.1f 秒" % [MILESTONES[n][0], MILESTONES[n][1], need - time]
-			break
-	_res_next.text = next_text
-	_res_line.best = best
-	_res_line.prev_best = _prev_best
-	_res_line.shown = 0.0
-
-	# 整塊從下面滑上來，停好才能按再玩一次，免得死掉那一下手還按著就直接重開
 	_result.visible = true
 	_result_ready = false
 	_res_button.disabled = true
+	_res_page.touch = touch_ui
+	_res_page.show_run(run, progress, _death_text)
 	_res_dim.modulate.a = 0.0
-	_res_slide.position.y = get_viewport_rect().size.y
-	var tw := create_tween()
-	tw.tween_property(_res_dim, "modulate:a", 1.0, 0.2)
-	tw.parallel().tween_property(_res_slide, "position:y", RESULT_DOWN, RESULT_SLIDE_TIME) \
-		.set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	tw.parallel().tween_method(func(v: float) -> void: _res_time.text = "%.1f 秒" % v,
-		0.0, time, RESULT_SLIDE_TIME + 0.25)
-	tw.parallel().tween_property(_res_line, "shown", time, RESULT_SLIDE_TIME + 0.25)
-	tw.tween_callback(func() -> void:
-		_result_ready = true
-		Ads.show_banner()
-		_res_button.disabled = false)
-	if _new_record:
-		# 破紀錄：秒數彈一下、周圍噴一圈黃色碎片、標籤彈出來
-		_res_tag.scale = Vector2.ZERO
-		_res_burst.t = 1.0
-		tw.tween_callback(func() -> void:
-			_res_tag.pivot_offset = _res_tag.size * 0.5
-			_res_time.pivot_offset = _res_time.size * 0.5
-			_res_burst.position = _res_time.size * 0.5
-			Input.vibrate_handheld(40))
-		tw.tween_property(_res_time, "scale", Vector2(1.12, 1.12), 0.08)
-		tw.parallel().tween_property(_res_burst, "t", 1.0, 0.7).from(0.01)
-		tw.parallel().tween_property(_res_tag, "scale", Vector2.ONE, 0.3) \
-			.set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-		tw.parallel().tween_property(_res_time, "scale", Vector2.ONE, 0.22).set_delay(0.08)
+	create_tween().tween_property(_res_dim, "modulate:a", 1.0, 0.2)
 
 
 func _make_label(font: Font, font_size: int) -> Label:
@@ -1103,14 +1078,15 @@ func _make_label(font: Font, font_size: int) -> Label:
 
 func _show_ready() -> void:
 	_license_button.visible = true
+	_badge_button.visible = true
 	_time_label.visible = false
 	_title_label.text = "[center][color=#%s]左[/color][color=#%s]右[/color]為難[/center]" % [
 		PLAYER_COLORS[0].lightened(0.15).to_html(false), PLAYER_COLORS[1].lightened(0.1).to_html(false)]
 	var text := "兩根拇指各管一隻\n兩邊都按住就開始"
 	if not touch_ui:
 		text = "WASD 管藍綠，方向鍵管橘紅\n按空白鍵開始"
-	if best > 0.0:
-		text += "\n最佳 %.1f 秒" % best
+	if progress.best_score > 0:
+		text += "\n最佳 %d 分" % progress.best_score
 	_sub_label.text = text
 
 
@@ -1124,16 +1100,10 @@ func _show_over() -> void:
 # ---------- 存檔 ----------
 
 func _load_best() -> void:
-	var cfg := ConfigFile.new()
-	if cfg.load(SAVE_PATH) == OK:
-		best = float(cfg.get_value("score", "best", 0.0))
-		_plays = int(cfg.get_value("score", "plays", 0))
+	progress = Progress.new()
+	progress.load_file(save_path)
 
 
 func _save_best() -> void:
-	if not save_enabled:
-		return
-	var cfg := ConfigFile.new()
-	cfg.set_value("score", "best", best)
-	cfg.set_value("score", "plays", _plays)
-	cfg.save(SAVE_PATH)
+	if save_enabled:
+		progress.save_file(save_path)

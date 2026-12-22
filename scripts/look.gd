@@ -170,6 +170,7 @@ func draw() -> void:
 	for i in 2:
 		draw_player(i)
 	draw_particles()
+	draw_floaters()
 	if g._blast_t > 0.0:
 		var k := 1.0 - g._blast_t / 0.5
 		g.draw_arc(g._blast_pos, maxf(1.0, k * Game.ARENA_R * 2.0), 0.0, TAU, 96,
@@ -205,6 +206,15 @@ func draw_particles() -> void:
 	for p in g._particles:
 		var ps := 8.0 * clampf(p.life * 2.0, 0.0, 1.0)
 		g.draw_rect(Rect2(p.pos - Vector2(ps, ps) * 0.5, Vector2(ps, ps)), p.color)
+
+
+## 加分的小字：從加分的那一點往上飄、慢慢淡掉
+func draw_floaters() -> void:
+	for f in g._floaters:
+		var k: float = 1.0 - f.life / Game.FLOAT_TIME
+		var w := g._font.get_string_size(f.text, HORIZONTAL_ALIGNMENT_LEFT, -1, 22).x
+		var at: Vector2 = f.pos + Vector2(-w * 0.5, -26.0 - 34.0 * (1.0 - pow(1.0 - k, 2.0)))
+		g.draw_string(g._font, at, f.text, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color(Game.ITEM_COLOR, minf(1.0, (1.0 - k) * 2.5)))
 
 
 ## 外圈黃弧＝離下一個成就還多久。回傳弧的終點角度，還沒開始走就回傳起點
