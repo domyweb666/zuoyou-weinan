@@ -5,6 +5,14 @@ extends RefCounted
 
 const BODY_SCALE := 1.25         # 角色畫得比判定大，判定範圍沒動
 const EYE_INK := Color("0b1a22")
+# 跑動的彈跳和擠壓，照跳斬大戰的做法。只動畫面，位置和判定都沒動
+const HOP_RATE := 13.0           # 腳步快慢：一秒約跳四下
+const HOP_HEIGHT := 4.5          # 跳多高。再高身體會蓋不住判定範圍
+const RUN_SQUASH := 0.13         # 落地壓扁、騰空拉長的幅度
+const KICK := 3.2                # 起步、停下、反向時彈一下的力道
+const SPRING_STIFF := 260.0
+const SPRING_DAMP := 9.0
+const SPRING_STEP := 1.0 / 120.0
 
 # 最上面蓋一層：四角壓暗、細顆粒、橫紋。三個都可以關成 0
 const VEIL_SHADER := """
@@ -41,6 +49,12 @@ var _layers: Array[DrawLayer] = []
 var _veil: ColorRect
 var _stretch: Array[float] = [0.0, 0.0]
 var _heading: Array[Vector2] = [Vector2.RIGHT, Vector2.LEFT]
+var _step: Array[float] = [0.0, 0.0]          # 腳步走到哪，每過 PI 落地一次
+var _run: Array[float] = [0.0, 0.0]           # 跑得多用力，0 停著、1 全速
+var _running: Array[bool] = [false, false]
+var _last_vel: Array[Vector2] = [Vector2.ZERO, Vector2.ZERO]
+var _spring: Array[float] = [0.0, 0.0]        # 起步、停下、反向的餘震，加在身高上
+var _spring_vel: Array[float] = [0.0, 0.0]
 
 
 # ---------- 進場與離場 ----------
@@ -125,12 +139,60 @@ func update(dt: float) -> void:
 		l.transform = g._world
 		l.queue_redraw()
 	for i in 2:
-		var moving := g.pvel[i].length() > 1.0 and g.state != Game.State.DYING
+		var moving := g.pvel[i].length() > 1.0 and (g.state == Game.State.READY or g.state == Game.State.PLAYING)
 		var k := 1.0 - exp(-dt * 14.0)
 		_stretch[i] = lerpf(_stretch[i], 1.0 if moving else 0.0, k)
 		if moving:
 			_heading[i] = _heading[i].slerp(g.pvel[i].normalized(), 1.0 - exp(-dt * 22.0))
+		_update_bounce(i, dt, g.pvel[i] if moving else Vector2.ZERO)
 	_update(dt, size, center)
+
+
+## 跑動的腳步，加上起步拉長、停下和反向壓扁的那一下
+func _update_bounce(i: int, dt: float, vel: Vector2) -> void:
+	var speed := minf(vel.length() / Game.PLAYER_SPEED, 1.0)
+	_run[i] = lerpf(_run[i], speed, 1.0 - exp(-dt * 20.0))
+	if _run[i] < 0.02:
+		_step[i] = 0.0             # 下次起步從腳踩地開始
+	else:
+		_step[i] = fmod(_step[i] + dt * HOP_RATE, PI)
+	if _running[i] and (speed < 0.2 or vel.dot(_last_vel[i]) < 0.0):
+		_running[i] = speed >= 0.2
+		_spring_vel[i] = -KICK
+	elif not _running[i] and speed > 0.6:
+		_running[i] = true
+		_spring_vel[i] = KICK
+	_last_vel[i] = vel
+	# 拆成小步算，掉格時才不會彈過頭
+	var steps := maxi(ceili(dt / SPRING_STEP), 1)
+	var h := dt / steps
+	for n in steps:
+		_spring_vel[i] -= _spring[i] * SPRING_STIFF * h
+		_spring_vel[i] *= exp(-SPRING_DAMP * h)
+		_spring[i] += _spring_vel[i] * h
+
+
+## 身體離地多高
+func hop(i: int) -> float:
+	return sin(_step[i]) * HOP_HEIGHT * _run[i]
+
+
+## 身體現在多高（1 是原本的樣子）。落地最扁、跳到最高點最長
+func body_height(i: int) -> float:
+	return clampf(1.0 - cos(_step[i] * 2.0) * RUN_SQUASH * _run[i] + _spring[i], 0.86, 1.2)
+
+
+## 身體被壓扁、拉長、跳起來之後的樣子。腳底踩在原地，只有頭往上長、往下縮
+func _squash_xf(i: int) -> Transform2D:
+	var tall := body_height(i)
+	var mid := g.ppos[i] + Vector2(0, Game.PLAYER_R * BODY_SCALE * (1.0 - tall) - hop(i))
+	return Transform2D(0.0, Vector2(1.0 / tall, tall), 0.0, mid)
+
+
+## 再加上順著跑的方向拉長。身體照這個畫，檢查也拿這個來比判定範圍
+func body_xf(i: int) -> Transform2D:
+	var s := _stretch[i]
+	return _squash_xf(i) * Transform2D(_heading[i].angle(), Vector2(1.0 + 0.14 * s, 1.0 - 0.06 * s), 0.0, Vector2.ZERO)
 
 
 ## 樣式自己每格要算的東西
@@ -258,16 +320,26 @@ func draw_player(i: int) -> void:
 	var r := Game.PLAYER_R * BODY_SCALE
 	if not dead:
 		_draw_trail(i, col, r)
-	# 跑起來身體順著方向拉長；被打到整個壓扁
+	# 跑起來身體順著方向拉長，一邊彈跳擠壓；被打到整個壓扁
 	var s := _stretch[i]
-	var xf := Transform2D(_heading[i].angle(), Vector2(1.0 + 0.24 * s, 1.0 - 0.1 * s), 0.0, p)
+	var xf := body_xf(i)
+	if not dead and _run[i] > 0.02:
+		# 腳下的影子留在地上，跳起來時變小，才看得出是離地
+		var small := 1.0 - 0.25 * hop(i) / HOP_HEIGHT
+		g.draw_set_transform_matrix(g._world * Transform2D(0.0, Vector2(small, 0.32 * small), 0.0, p + Vector2(0, r * 0.95)))
+		g.draw_circle(Vector2.ZERO, r, Color(EYE_INK, 0.35 * _run[i] * col.a))
 	if dead:
 		p += Vector2(0, r * 0.25)
 		xf = Transform2D(0.0, Vector2(1.45, 0.78), 0.0, p)
 	g.draw_set_transform_matrix(g._world * xf)
 	g.draw_circle(Vector2.ZERO, r, col)
-	g.draw_set_transform_matrix(g._world)
-	_draw_face(i, p if dead else p + _heading[i] * 2.5 * s, dead, col.a)
+	if dead:
+		g.draw_set_transform_matrix(g._world)
+		_draw_face(i, p, true, col.a)
+	else:
+		g.draw_set_transform_matrix(g._world * _squash_xf(i))
+		_draw_face(i, _heading[i] * 2.5 * s, false, col.a)
+		g.draw_set_transform_matrix(g._world)
 	if g._shield[i]:
 		g.draw_arc(p, r + 7.0, 0.0, TAU, 40, Game.SHIELD_COLOR, 4.0, true)
 	if g._slow_t > 0.0:
