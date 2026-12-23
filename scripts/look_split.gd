@@ -339,7 +339,11 @@ func draw_sticks(_size: Vector2) -> void:
 		var col := body_color(i)
 		var home := s.shown
 		var plate := _hole(i)
-		if s.touch != -1:
+		if s.touch != -1 and g.control == Game.MoveBy.DRAG:
+			# 拖曳沒有中心點，只標出拇指在哪
+			g.draw_circle(s.last, Game.STICK_KNOB_R + 10.0, plate)
+			g.draw_circle(s.last, Game.STICK_KNOB_R, col)
+		elif s.touch != -1:
 			# 底盤是一塊比背景暗的實心圓，跟場地同一種做法；有在推的時候外圈亮起來
 			g.draw_circle(home, Game.STICK_R, plate)
 			g.draw_arc(home, Game.STICK_R, 0.0, TAU, 64, col if s.active else RING[i], 6.0, true)
