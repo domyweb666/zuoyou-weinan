@@ -7,7 +7,7 @@ const BODY_SCALE := 1.25         # 角色畫得比判定大，判定範圍沒動
 const EYE_INK := Color("0b1a22")
 # 跑動的彈跳和擠壓，照跳斬大戰的做法。只動畫面，位置和判定都沒動
 const HOP_RATE := 13.0           # 腳步快慢：一秒約跳四下
-const HOP_HEIGHT := 4.5          # 跳多高。再高身體會蓋不住判定範圍
+const HOP_HEIGHT := 1.5          # 跳多高。高了上下走會看起來一頓一頓，因為這是從上往下看的場地
 const RUN_SQUASH := 0.13         # 落地壓扁、騰空拉長的幅度
 const KICK := 3.2                # 起步、停下、反向時彈一下的力道
 const SPRING_STIFF := 260.0
@@ -141,9 +141,13 @@ func update(dt: float) -> void:
 	for i in 2:
 		var moving := g.pvel[i].length() > 1.0 and (g.state == Game.State.READY or g.state == Game.State.PLAYING)
 		var k := 1.0 - exp(-dt * 14.0)
-		_stretch[i] = lerpf(_stretch[i], 1.0 if moving else 0.0, k)
+		_stretch[i] = lerpf(_stretch[i], minf(g.pvel[i].length() / Game.PLAYER_SPEED, 1.0) if moving else 0.0, k)
 		if moving:
-			_heading[i] = _heading[i].slerp(g.pvel[i].normalized(), 1.0 - exp(-dt * 22.0))
+			var dir := g.pvel[i].normalized()
+			# 往回走時直接翻面：拉長的樣子前後一樣，慢慢轉反而會先歪到旁邊
+			if _heading[i].dot(dir) < 0.0:
+				_heading[i] = -_heading[i]
+			_heading[i] = _heading[i].slerp(dir, 1.0 - exp(-dt * 40.0))
 		_update_bounce(i, dt, g.pvel[i] if moving else Vector2.ZERO)
 	_update(dt, size, center)
 
@@ -174,7 +178,8 @@ func _update_bounce(i: int, dt: float, vel: Vector2) -> void:
 
 ## 身體離地多高
 func hop(i: int) -> float:
-	return sin(_step[i]) * HOP_HEIGHT * _run[i]
+	var s := sin(_step[i])
+	return s * s * HOP_HEIGHT * _run[i]   # 平方：落地那一下才不會硬轉彎
 
 
 ## 身體現在多高（1 是原本的樣子）。落地最扁、跳到最高點最長
@@ -182,10 +187,10 @@ func body_height(i: int) -> float:
 	return clampf(1.0 - cos(_step[i] * 2.0) * RUN_SQUASH * _run[i] + _spring[i], 0.86, 1.2)
 
 
-## 身體被壓扁、拉長、跳起來之後的樣子。腳底踩在原地，只有頭往上長、往下縮
+## 身體被壓扁、拉長、跳起來之後的樣子。中心留在真正的位置，不然上下走會忽快忽慢
 func _squash_xf(i: int) -> Transform2D:
 	var tall := body_height(i)
-	var mid := g.ppos[i] + Vector2(0, Game.PLAYER_R * BODY_SCALE * (1.0 - tall) - hop(i))
+	var mid := g.ppos[i] - Vector2(0, hop(i))
 	return Transform2D(0.0, Vector2(1.0 / tall, tall), 0.0, mid)
 
 

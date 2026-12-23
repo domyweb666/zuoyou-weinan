@@ -5,15 +5,14 @@ extends Node2D
 const ARENA_R := 310.0
 const PLAYER_R := 13.0
 const HIT_SCALE := 0.8          # 判定比看到的小一點，擦邊不算
-# 移動：推多推少都是同一個速度，搖桿只管方向；起步、停下、反向都有很短的加減速，角色才有重量
+# 移動照平面 RPG：推了就走、放開就停、轉彎馬上轉，只有一種速度，搖桿只管方向（多米 2026-12-23 定的）
 const PLAYER_SPEED := 375.0
-const PLAYER_RAMP := 0.075        # 站著到全速幾秒
-const TURN_BOOST := 2.0           # 煞車和反向的加減速是起步的幾倍，閃人才跟手
 # 搖桿的數字都是畫面單位。iPhone 橫拿時 1 單位約 0.09 公釐，所以 11 大概是 1 公釐
 const STICK_R := 110.0            # 畫出來的大小（直徑約 2 公分，跟拇指差不多寬）
 const STICK_KNOB_R := 40.0        # 拇指那顆
-const STICK_THROW := 61.0         # 中心點離拇指最遠這麼多，越小往回滑越快轉向，越大方向越穩
+const STICK_THROW := 48.0         # 中心點離拇指最遠這麼多，越小往回滑越快轉向，越大方向越穩
 const STICK_DEAD := 11.0          # 拇指離中心超過這麼多才走，手指放上去的抖動不到這個數
+const STICK_KEEP := 7.0           # 已經在走的話，退到這麼近才停。跟上面差一點，拇指停在邊界才不會走走停停
 const STICK_GRAB := 2.0          # 手指落在搖桿半徑的幾倍內算按到
 const STICK_WIDE_TOP := 0.3       # 玩的時候左右半邊螢幕都能按，只有最上面這一段不算
 const SAVE_PATH := "user://save.cfg"
@@ -231,6 +230,10 @@ func _input(event: InputEvent) -> void:
 				_res_page.skip()   # 結算頁的動畫還在跑就點一下：直接跳到最後
 			# 搖桿位置固定，手指要按在搖桿附近才抓得到
 			_grab_stick(event.index, event.position)
+			# 同一根手指重複送「按下」時當成滑動，不然那一次的位置會漏掉
+			for s in sticks:
+				if s.touch == event.index:
+					_push_stick(s, event.position)
 		else:
 			_touches.erase(event.index)
 			for s in sticks:
@@ -276,7 +279,7 @@ func _push_stick(s: Stick, at: Vector2) -> void:
 	if d.length() > STICK_THROW:
 		d = d.limit_length(STICK_THROW)
 		s.origin = at - d
-	s.active = d.length() > STICK_DEAD
+	s.active = d.length() > (STICK_KEEP if s.active else STICK_DEAD)
 	s.vec = d / STICK_THROW
 
 
@@ -295,7 +298,6 @@ func _move(i: int) -> Vector2:
 		return (override_moves[i] as Vector2).limit_length(1.0)
 	if not sticks[i].active:
 		return _keyboard(i)
-	# 推多推少都是同一個速度，搖桿只管方向
 	return sticks[i].vec.normalized()
 
 
@@ -451,21 +453,12 @@ func _reset_field() -> void:
 	_update_top_line()
 
 
-## 很短的加減速，讓角色有一點重量；煞車和反向比起步快，閃得掉（做法跟跳斬大戰一樣）
-func _next_velocity(from: Vector2, move: Vector2, dt: float) -> Vector2:
-	var to := move * PLAYER_SPEED
-	var accel := PLAYER_SPEED / PLAYER_RAMP
-	if from != Vector2.ZERO and from.dot(to) <= 0.0:
-		accel *= TURN_BOOST
-	return from.move_toward(to, accel * dt)
-
-
 func _step(dt: float) -> void:
 	time += dt
 	_check_milestone()
 
 	for i in 2:
-		pvel[i] = _next_velocity(pvel[i], _move(i), dt)
+		pvel[i] = _move(i) * PLAYER_SPEED
 		ppos[i] += pvel[i] * dt
 		ppos[i] = ppos[i].limit_length(ARENA_R - PLAYER_R)
 		_grace[i] = maxf(0.0, _grace[i] - dt)
