@@ -5,24 +5,16 @@ extends Node2D
 const ARENA_R := 310.0
 const PLAYER_R := 13.0
 const HIT_SCALE := 0.8          # 判定比看到的小一點，擦邊不算
-# 移動有兩種，開始畫面和結算頁可以切換：
-# 拖曳：拇指移多少，角色就移多少（乘 DRAG_GAIN），拇指停角色就停。沒有死區、沒有中心點
-# 搖桿：固定速度，只管方向。推了就走、放開就停、轉彎馬上轉（多米 2026-12-23 定的）
-enum MoveBy { DRAG, STICK }
-const CONTROL_NAMES: Array[String] = ["現在：直接拖", "現在：搖桿"]
+# 移動：拇指移多少，角色就移多少（乘 DRAG_GAIN），拇指停角色就停。沒有死區、沒有中心點（多米 2026-12-24 定案，搖桿已拿掉）
 const DRAG_GAIN := 1.5           # 越大拇指越省力，越小越細
 const DRAG_MAX_STEP := 24.0      # 一格最多移這麼多，再快會直接穿過尖刺；沒走完的下一格補上
-const PLAYER_SPEED := 375.0
-# 搖桿的數字都是畫面單位。iPhone 橫拿時 1 單位約 0.09 公釐，所以 11 大概是 1 公釐
+const PLAYER_SPEED := 375.0      # 鍵盤和模擬玩家的速度；手指拖曳不受這個限制
+# 左右兩個放拇指的圈。數字是畫面單位，iPhone 橫拿時 1 單位約 0.09 公釐
 const STICK_R := 110.0            # 畫出來的大小（直徑約 2 公分，跟拇指差不多寬）
 const STICK_KNOB_R := 40.0        # 拇指那顆
-const STICK_THROW := STICK_R - STICK_KNOB_R   # 拇指在圈內時中心點不動，看到的方向就是走的方向；滑出圈外中心點才跟
-const STICK_DEAD := 11.0          # 拇指離中心超過這麼多才走，手指放上去的抖動不到這個數
-const STICK_KEEP := 7.0           # 已經在走的話，退到這麼近才停。跟上面差一點，拇指停在邊界才不會走走停停
-const STICK_GRAB := 2.0          # 手指落在搖桿半徑的幾倍內算按到
+const STICK_GRAB := 2.0          # 手指落在圈半徑的幾倍內算按到
 const STICK_WIDE_TOP := 0.3       # 玩的時候左右半邊螢幕都能按，只有最上面這一段不算
 const SAVE_PATH := "user://save.cfg"
-const CONTROL_PATH := "user://control.cfg"
 const TRAIL_LEN := 10            # 角色尾巴留幾格。舊手機掉格可以調小
 
 const PLAYER_COLORS: Array[Color] = [Color("20a5a6"), Color("dd5639")]
@@ -130,12 +122,9 @@ class Item:
 
 class Stick:
 	var touch := -1
-	var origin := Vector2.ZERO   # 搖桿的中心點：手指落下的地方，拇指滑過頭會被拖著走，畫面上的搖桿跟著它畫
-	var vec := Vector2.ZERO
-	var active := false          # 有沒有在推（過了死區）
 	var last := Vector2.ZERO     # 拇指現在的位置
-	var drag := Vector2.ZERO     # 拖曳：角色還欠多少沒走
-	var shown := Vector2.ZERO    # 畫出來的位置，慢一點點跟上 origin，放開就滑回原位
+	var drag := Vector2.ZERO     # 角色還欠多少沒走
+	var shown := Vector2.ZERO    # 圈畫在哪：放開後從拇指離開的地方滑回原位
 
 
 var state: int = State.READY
@@ -148,11 +137,10 @@ var pvel: Array[Vector2] = [Vector2.ZERO, Vector2.ZERO]
 var hazards: Array[Hazard] = []
 var items: Array[Item] = []
 var sticks: Array[Stick] = [Stick.new(), Stick.new()]
-var override_moves: Array = []   # 自動試玩用：塞兩個 Vector2 就不讀搖桿
+var override_moves: Array = []   # 自動試玩用：塞兩個 Vector2 就不讀手指和鍵盤
 var diff := Difficulty.new()
 var look: Look = LookSplit.new()   # 畫面怎麼畫（樣式「一分為二」）
 var touch_ui := OS.has_feature("mobile")   # 手機才提示「按住這裡」；電腦用鍵盤
-var control: int = MoveBy.DRAG
 var save_enabled := true         # 自動試玩會關掉，免得蓋掉真的紀錄
 
 var _rng := RandomNumberGenerator.new()
@@ -209,7 +197,6 @@ var _title_label: RichTextLabel
 var _sub_label: Label
 var _badges: AchievementPage
 var _badge_button: Button
-var _control_button: Button
 var _result: Control
 var _res_dim: ColorRect
 var _res_page: ResultPage
@@ -239,7 +226,7 @@ func _input(event: InputEvent) -> void:
 			_touches[event.index] = true
 			if state == State.OVER:
 				_res_page.skip()   # 結算頁的動畫還在跑就點一下：直接跳到最後
-			# 搖桿位置固定，手指要按在搖桿附近才抓得到
+			# 圈的位置固定；玩的時候半邊螢幕都能按
 			_grab_stick(event.index, event.position)
 			# 同一根手指重複送「按下」時當成滑動，不然那一次的位置會漏掉
 			for s in sticks:
@@ -250,8 +237,6 @@ func _input(event: InputEvent) -> void:
 			for s in sticks:
 				if s.touch == event.index:
 					s.touch = -1
-					s.vec = Vector2.ZERO
-					s.active = false
 	elif event is InputEventScreenDrag:
 		var held := false
 		for s in sticks:
@@ -263,7 +248,7 @@ func _input(event: InputEvent) -> void:
 			_grab_stick(event.index, event.position)
 
 
-## 這一點算不算按到第 i 支搖桿
+## 這一點算不算按到第 i 個圈
 func _in_stick_zone(i: int, at: Vector2) -> bool:
 	if at.distance_to(_stick_home(i)) <= STICK_R * STICK_GRAB:
 		return true
@@ -278,23 +263,13 @@ func _grab_stick(index: int, at: Vector2) -> void:
 		var s: Stick = sticks[i]
 		if s.touch == -1 and _in_stick_zone(i, at):
 			s.touch = index
-			# 手指落在哪，哪裡就是中心：放上去不會動，推出去才走
-			s.origin = at
-			s.last = at
-			s.vec = Vector2.ZERO
-			s.active = false
+			s.last = at   # 放上去不會動，滑了才走
 
 
-## 拇指滑過頭時中心點跟上去，往回滑才會馬上轉向，不用先滑回搖桿中間
+## 記下拇指移了多少，_drag_player 再搬到角色身上
 func _push_stick(s: Stick, at: Vector2) -> void:
 	s.drag += (at - s.last) * DRAG_GAIN
 	s.last = at
-	var d := at - s.origin
-	if d.length() > STICK_THROW:
-		d = d.limit_length(STICK_THROW)
-		s.origin = at - d
-	s.active = d.length() > (STICK_KEEP if s.active else STICK_DEAD)
-	s.vec = d / STICK_THROW
 
 
 func _keyboard(i: int) -> Vector2:
@@ -307,12 +282,11 @@ func _keyboard(i: int) -> Vector2:
 	return v.normalized()
 
 
+## 鍵盤或模擬玩家要往哪走
 func _move(i: int) -> Vector2:
 	if override_moves.size() == 2:
 		return (override_moves[i] as Vector2).limit_length(1.0)
-	if not sticks[i].active:
-		return _keyboard(i)
-	return sticks[i].vec.normalized()
+	return _keyboard(i)
 
 
 func _stick_home(i: int) -> Vector2:
@@ -324,11 +298,11 @@ func _any_input() -> bool:
 	return not _touches.is_empty() or Input.is_physical_key_pressed(KEY_SPACE)
 
 
-## 按在授權鈕上、或授權頁開著的時候，這一下不算放上搖桿
+## 按在授權鈕上、或授權頁開著的時候，這一下不算放上拇指
 func _on_button(at: Vector2) -> bool:
 	if _license.visible or _badges.visible:
 		return true
-	for b: Button in [_license_button, _badge_button, _control_button, _res_page.badges]:
+	for b: Button in [_license_button, _badge_button, _res_page.badges]:
 		if b.is_visible_in_tree() and b.get_global_rect().has_point(at):
 			return true
 	return false
@@ -351,7 +325,7 @@ func _wants_start() -> bool:
 		return false
 	if Input.is_physical_key_pressed(KEY_SPACE):
 		return true
-	# 開始畫面和結算頁都要兩根拇指放上搖桿才開始（結算頁也能按按鈕），手一放上去就是玩的姿勢
+	# 開始畫面和結算頁都要兩根拇指都放上圈才開始（結算頁也能按按鈕），手一放上去就是玩的姿勢
 	return sticks[0].touch != -1 and sticks[1].touch != -1
 
 
@@ -362,7 +336,7 @@ func _process(dt: float) -> void:
 	for i in 2:
 		var s: Stick = sticks[i]
 		var held := s.touch != -1
-		var to := s.origin if held else _stick_home(i)
+		var to := s.last if held else _stick_home(i)
 		s.shown = to if held or s.shown == Vector2.ZERO else s.shown.lerp(to, 1.0 - exp(-dt * 30.0))
 	var world_dt := dt
 	var zoom_to := 1.0
@@ -422,7 +396,6 @@ func _idle_orbit() -> void:
 func start_game(run_seed := -1) -> void:
 	_license_button.visible = false
 	_badge_button.visible = false
-	_control_button.visible = false
 	if run_seed < 0:
 		_rng.randomize()
 	else:
@@ -471,7 +444,7 @@ func _reset_field() -> void:
 	_update_top_line()
 
 
-## 拖曳：把拇指移動的量搬到角色身上
+## 把拇指移動的量搬到角色身上
 func _drag_player(i: int, dt: float) -> void:
 	var s: Stick = sticks[i]
 	# 頂到牆的那一段不記帳，拇指一往回角色就跟著回
@@ -491,7 +464,7 @@ func _step(dt: float) -> void:
 	_check_milestone()
 
 	for i in 2:
-		if control == MoveBy.DRAG and override_moves.is_empty() and _keyboard(i) == Vector2.ZERO:
+		if override_moves.is_empty() and _keyboard(i) == Vector2.ZERO:
 			_drag_player(i, dt)
 		else:
 			pvel[i] = _move(i) * PLAYER_SPEED
@@ -1004,35 +977,18 @@ func _build_ui() -> void:
 	_build_result(layer, font)
 	_build_license(layer, font)
 	_build_badges(layer, font)
-	_build_control(layer, font)
 
 
 func _build_license(layer: CanvasLayer, font: Font) -> void:
 	_license = LicensePage.new()
 	_license.build(font)
 	add_child(_license)
-	# 放在右邊搖桿正下方，閃開瀏海、圓角和中間那條橫線
-	_license_button = _corner_button(layer, font, "授權", 0.86, Color(CREAM, 0.6))
+	# 放在右邊的圈正下方，閃開瀏海、圓角和中間那條橫線
+	_license_button = _corner_button(layer, font, "隱私與授權", 0.86, Color(CREAM, 0.6))
 	_license_button.pressed.connect(_license.open)
 
 
-## 換移動方式的鈕，正中間最下面。選了會記住
-func _build_control(layer: CanvasLayer, font: Font) -> void:
-	if save_enabled:
-		var cfg := ConfigFile.new()
-		if cfg.load(CONTROL_PATH) == OK:
-			control = clampi(int(cfg.get_value("control", "id", control)), 0, 1)
-	_control_button = _corner_button(layer, font, CONTROL_NAMES[control], 0.5, ITEM_COLOR)
-	_control_button.pressed.connect(func() -> void:
-		control = 1 - control
-		_control_button.text = CONTROL_NAMES[control]
-		if save_enabled:
-			var cfg := ConfigFile.new()
-			cfg.set_value("control", "id", control)
-			cfg.save(CONTROL_PATH))
-
-
-## 成就頁，還有開始畫面左邊搖桿正下方的成就鈕（結算頁自己另外有一顆）
+## 成就頁，還有開始畫面左邊的圈正下方的成就鈕（結算頁自己另外有一顆）
 func _build_badges(layer: CanvasLayer, font: Font) -> void:
 	_badges = AchievementPage.new()
 	_badges.build(font)
@@ -1052,7 +1008,7 @@ func _open_badges() -> void:
 		_badges.open(progress, run.get("got", []) if state == State.OVER else [])
 
 
-## 開始畫面搖桿正下方的小字鈕
+## 開始畫面圈正下方的小字鈕
 func _corner_button(layer: CanvasLayer, font: Font, text: String, x: float, color: Color) -> Button:
 	var b := Button.new()
 	b.text = text
@@ -1110,7 +1066,6 @@ func _build_result(layer: CanvasLayer, font: Font) -> void:
 	# 停好才能按再玩一次，免得死掉那一下手還按著就直接重開
 	_res_page.arrived.connect(func() -> void:
 		_result_ready = true
-		_control_button.visible = true
 		_res_button.disabled = false
 		if not _badges.visible:
 			Ads.show_banner())

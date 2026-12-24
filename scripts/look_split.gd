@@ -20,7 +20,7 @@ const ANGLES: Array[float] = [7.0, -10.0, 14.0, -6.0, 11.0, -14.0, 8.0, -9.0]
 const SWAY := 1.5                 # 中線平常左右擺幾度
 const WIPE_TIME := 0.9            # 換色的圓從場地中間擴到畫面外要幾秒
 const WIPE_REACH := 1200.0
-const HOLE := 0.68                # 場地和搖桿底盤比兩邊的底色暗多少
+const HOLE := 0.68                # 場地和放拇指的圈比兩邊的底色暗多少
 const RING: Array[Color] = [Color("1f7f86"), Color("ab4a3a")]   # 場地邊線，左半圈與右半圈
 const EDGE_W := 8.0
 
@@ -142,7 +142,7 @@ func _base(side: int) -> Color:
 	return _to[side] if _wipe * WIPE_REACH > Game.ARENA_R else _from[side]
 
 
-## 場地、搖桿底盤、浮雷中間的洞都用這個顏色：比那一邊的底色暗一階
+## 場地、放拇指的圈、浮雷中間的洞都用這個顏色：比那一邊的底色暗一階
 func _hole(side: int) -> Color:
 	var c := _base(side) * HOLE
 	c.a = 1.0
@@ -331,7 +331,7 @@ func draw_item(it: Game.Item) -> void:
 	g.draw_set_transform_matrix(g._world)
 
 
-# ---------- 搖桿 ----------
+# ---------- 放拇指的圈 ----------
 
 func draw_sticks(_size: Vector2) -> void:
 	for i in 2:
@@ -339,15 +339,10 @@ func draw_sticks(_size: Vector2) -> void:
 		var col := body_color(i)
 		var home := s.shown
 		var plate := _hole(i)
-		if s.touch != -1 and g.control == Game.MoveBy.DRAG:
-			# 拖曳沒有中心點，只標出拇指在哪
+		if s.touch != -1:
+			# 只標出拇指在哪
 			g.draw_circle(s.last, Game.STICK_KNOB_R + 10.0, plate)
 			g.draw_circle(s.last, Game.STICK_KNOB_R, col)
-		elif s.touch != -1:
-			# 底盤是一塊比背景暗的實心圓，跟場地同一種做法；有在推的時候外圈亮起來
-			g.draw_circle(home, Game.STICK_R, plate)
-			g.draw_arc(home, Game.STICK_R, 0.0, TAU, 64, col if s.active else RING[i], 6.0, true)
-			g.draw_circle(home + s.vec.limit_length(1.0) * (Game.STICK_R - Game.STICK_KNOB_R), Game.STICK_KNOB_R, col)
 		else:
 			# 手沒放上去時閃一閃，告訴你拇指放哪
 			var a := 0.75 + 0.2 * sin(g._pulse * 4.0)

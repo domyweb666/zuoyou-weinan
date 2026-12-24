@@ -2,8 +2,8 @@ class_name Ads
 ## 廣告：只有結算頁正上方一條橫幅。規劃在 docs/廣告規劃.md。
 ## 沒網路、沒載到、不是手機，都當成沒有廣告，遊戲照常走。用 Godot 在電腦上開會看到外掛畫的假廣告。
 
-# 送審那一版才改成 true。試玩時點到自己的正式廣告，AdMob 帳號可能被停權
-const USE_REAL_ADS := false
+# 2026-12-24 起是正式廣告（準備上架）。TestFlight 試玩時不要點廣告，點自己的廣告 AdMob 帳號可能被停權
+const USE_REAL_ADS := true
 const TEST_BANNER_ID := "ca-app-pub-3940256099942544/2934735716"   # Google 公開的 iOS 測試編號
 const REAL_BANNER_ID := "ca-app-pub-7643759977011671/3494861482"
 # 沒載到的話，隔這麼久才再要一次

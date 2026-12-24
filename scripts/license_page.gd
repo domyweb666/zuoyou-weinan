@@ -1,6 +1,7 @@
 class_name LicensePage
 extends CanvasLayer
-## 授權頁：音效、音樂、字型、引擎的作者與授權。清單照 docs/素材授權清單.md，兩邊要一起改。
+## 隱私與授權頁：右上角連到隱私政策（App Store 規定 app 裡要找得到），下面是音效、音樂、字型、引擎的作者與授權。
+## 清單照 docs/素材授權清單.md，兩邊要一起改。
 ## 內容很長，第一次打開才建。
 
 const BG := Color("0b2531")   # 跟開局背景左半邊同色（look_split.gd 的第一套）
@@ -8,6 +9,7 @@ const CREAM := Color("f5e8d1")
 const YELLOW := Color("ffca52")
 const FONT_LICENSE_PATH := "res://assets/fonts/OFL.txt"
 const ADMOB_LICENSE_PATH := "res://addons/admob/LICENSE"
+const PRIVACY_URL := "https://domyweb.org/tools/zuoyou/privacy/"
 const SIDE := 0.12    # 左右各留一成二，閃開瀏海
 
 var scroll: ScrollContainer
@@ -32,27 +34,39 @@ func build(font: Font) -> void:
 	column.add_theme_constant_override("separation", 12)
 	add_child(column)
 
-	var close := Button.new()
-	close.name = "Back"
-	close.text = "返回"
-	close.focus_mode = Control.FOCUS_NONE
-	close.custom_minimum_size = Vector2(140, 76)
-	close.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
-	close.add_theme_font_override("font", font)
-	close.add_theme_font_size_override("font_size", 28)
-	close.add_theme_color_override("font_color", CREAM)
-	var box := StyleBoxFlat.new()
-	box.bg_color = Color("1e3456")
-	box.set_corner_radius_all(18)
-	for style_name in ["normal", "hover", "pressed"]:
-		close.add_theme_stylebox_override(style_name, box)
+	var top := HBoxContainer.new()
+	column.add_child(top)
+	var close := _button("Back", "返回", 140.0)
 	close.pressed.connect(hide)
-	column.add_child(close)
+	top.add_child(close)
+	var gap := Control.new()
+	gap.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top.add_child(gap)
+	var privacy := _button("Privacy", "隱私政策", 200.0)
+	privacy.pressed.connect(func() -> void: OS.shell_open(PRIVACY_URL))
+	top.add_child(privacy)
 
 	scroll = ScrollContainer.new()
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	column.add_child(scroll)
+
+
+func _button(node_name: String, text: String, width: float) -> Button:
+	var b := Button.new()
+	b.name = node_name
+	b.text = text
+	b.focus_mode = Control.FOCUS_NONE
+	b.custom_minimum_size = Vector2(width, 76)
+	b.add_theme_font_override("font", _font)
+	b.add_theme_font_size_override("font_size", 28)
+	b.add_theme_color_override("font_color", CREAM)
+	var box := StyleBoxFlat.new()
+	box.bg_color = Color("1e3456")
+	box.set_corner_radius_all(18)
+	for style_name in ["normal", "hover", "pressed"]:
+		b.add_theme_stylebox_override(style_name, box)
+	return b
 
 
 func open() -> void:
